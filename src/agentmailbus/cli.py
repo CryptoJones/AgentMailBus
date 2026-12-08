@@ -175,15 +175,24 @@ def _no_socket_for_opencode(args) -> None:
         raise SystemExit("--socket is not used with --harness opencode: the plugin's socket is derived")
 
 
+def _terminate_signals() -> tuple[signal.Signals, ...]:
+    """SIGTERM and SIGHUP where they exist. Windows has neither, so the tuple is
+    empty there and the server is stopped by the caller closing the pipe instead."""
+    sigs = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        sigs.append(signal.SIGHUP)
+    return tuple(sigs)
+
+
 def _mcp(args) -> None:
     # SIGTERM and SIGHUP end the server through its cleanup, so the binding file goes.
     # The first one also ignores any that follow, so nothing cuts the cleanup short.
     def _stop(*_):
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in _terminate_signals():
             signal.signal(signum, signal.SIG_IGN)
         sys.exit(0)
 
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in _terminate_signals():
         signal.signal(signum, _stop)
     harness = check_harness(args.harness)
     _no_socket_for_opencode(args)
@@ -260,7 +269,7 @@ def _mcp(args) -> None:
         serve_stdio(sender, rpc)
     finally:
         # A second signal must not cut the cleanup short.
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in _terminate_signals():
             signal.signal(signum, signal.SIG_IGN)
         # Only this server's own file. Another process may have bound the name since.
         if path is not None and binding is not None:

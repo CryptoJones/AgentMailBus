@@ -7,9 +7,42 @@ from pathlib import Path
 
 import pytest
 
+from agentmailbus import sock
 from agentmailbus.adapters import claude_frames, deliver_claude, deliver_dsh, deliver_wake, peer_token
 from agentmailbus.mcp import handle_request
 from agentmailbus.net import ip_allowed, load_secret, parse_allow
+
+
+def test_port_for_is_deterministic_and_distinct() -> None:
+    # The same path always maps to the same port, so a client and the server that
+    # owns it agree on the port without sharing anything but the path.
+    assert sock._port_for("/run/agentmailbus/relay.sock") == sock._port_for("/run/agentmailbus/relay.sock")
+    # Different paths do not collide.
+    assert sock._port_for("/a/relay.sock") != sock._port_for("/b/relay.sock")
+    # The port stays inside the documented 20000..29999 band and is a valid port.
+    for path in ("", "/x", "relay.sock", "C:\\Users\\me\\.local\\share\\agentmailbus\\relay.sock", "\u00fcnicode\u2014\u2014"):
+        port = sock._port_for(path)
+        assert 20000 <= port <= 29999
+        assert 1 <= port <= 65535
+
+
+def test_port_for_is_stable_across_processes() -> None:
+    # The mapping is a pure function of the path, so a second process computing it
+    # gets the same value; this guards the guarantee the module's docstring makes.
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]);"
+        " from agentmailbus.sock import _port_for;"
+        " print(_port_for(sys.argv[2]))"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    out = subprocess.run(
+        [sys.executable, "-c", code, src, "/run/agentmailbus/relay.sock"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert int(out) == sock._port_for("/run/agentmailbus/relay.sock")
 
 
 def test_lan_allowlist() -> None:
@@ -42,7 +75,9 @@ def test_wake_file_is_private(tmp_path: Path) -> None:
     }
     assert deliver_wake(binding, message) is True
     path = Path(binding["wake"])
-    assert (path.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        # Windows has no Unix mode bits; the file inherits the directory's ACL.
+        assert (path.stat().st_mode & 0o777) == 0o600
     line = json.loads(path.read_text().splitlines()[0])
     assert line["text"] == "hello"
     assert line["from"] == "alpha"
@@ -72,11 +107,17 @@ def _serve(path: Path, got: list) -> threading.Event:
     ready = threading.Event()
 
     def run() -> None:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.bind(str(path))
-        sock.listen(1)
+        if sock.HAS_UNIX:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+        else:
+            # On Windows the product connects to 127.0.0.1 at the port the path
+            # maps to, so listen on that same address and port.
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", sock._port_for(str(path))))
+        listener.listen(1)
         ready.set()
-        conn, _ = sock.accept()
+        conn, _ = listener.accept()
         data = b""
         while b"\n" not in data:
             chunk = conn.recv(4096)
@@ -85,7 +126,7 @@ def _serve(path: Path, got: list) -> threading.Event:
             data += chunk
         got.append(json.loads(data.split(b"\n", 1)[0]))
         conn.close()
-        sock.close()
+        listener.close()
 
     threading.Thread(target=run).start()
     assert ready.wait(2)
