@@ -71,7 +71,7 @@ Agents working on a task can join a named room (matching `^[A-Za-z0-9][A-Za-z0-9
 
 If the room does not exist yet, joining creates it; when `key` is non-empty (at most 256 characters, no NUL byte, not whitespace-only), the broker stores a per-room `scrypt` hash of the key and refuses future joins without the matching key (`bad-room-key`). Supplying a `key` when joining an existing open room is refused with `room-key-conflict`. Each agent may belong to at most 100 rooms (`too-many-rooms`).
 
-Room membership is tied to live registration: `leave_room`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, cancels any queued room copies for that membership (and `_flush` re-verifies current room membership and epoch before delivery), and deletes empty rooms when the last member leaves. Each room incarnation carries an internal `epoch` so deleting and recreating a room name never lets an old message id replay prior room text into the new room.
+Room membership is tied to live registration: `leave_room`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, cancels any queued room copies for that membership (and `_flush` verifies current room membership and epoch for queued room copies before claiming them), and deletes empty rooms when the last member leaves. Each room incarnation carries an internal `epoch` so deleting and recreating a room name never lets an old message id replay prior room text into the new room.
 
 ```json
 {"type":"leave_room","id":"<uuid>","from":"grok-aima","room":"task-auth"}

@@ -152,6 +152,8 @@ LIST_ROOMS_TOOL = {
 ROOM_OP_TOOLS = {"join_room", "leave_room", "list_rooms"}
 ALL_TOOLS = (SEND_TOOL, BROADCAST_TOOL, JOIN_ROOM_TOOL, LEAVE_ROOM_TOOL, ROOM_SEND_TOOL, LIST_ROOMS_TOOL)
 TOOL_ARGS = {
+    "send": {"to", "text", "priority", "id"},
+    "broadcast": {"text", "priority", "id"},
     "join_room": {"room", "key"},
     "leave_room": {"room"},
     "room_send": {"room", "text", "priority", "id"},
@@ -290,7 +292,10 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
                 f"bad-arguments (message id {msg_id}; this attempt sent nothing): broadcast takes no `to`, "
                 "use send to reach one agent",
             )
-        extra = _unexpected_args(args, tool) if tool == "room_send" else []
+        extra = _unexpected_args(args, tool)
+        # Preserve legacy send tolerance for an ignored `from` argument (test_mcp_send_cannot_spoof_sender).
+        if tool == "send":
+            extra = [k for k in extra if k != "from"]
         if extra:
             return _tool_error(
                 mid,

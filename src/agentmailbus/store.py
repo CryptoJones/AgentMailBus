@@ -197,6 +197,13 @@ class BrokerStore:
         rcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(rooms)")}
         if "epoch" not in rcols:
             self.conn.execute("ALTER TABLE rooms ADD COLUMN epoch TEXT NOT NULL DEFAULT ''")
+        # Legacy pre-epoch room rows must never match any newly created room incarnation.
+        self.conn.execute(
+            "UPDATE messages SET room_epoch='legacy' WHERE room != '' AND room_epoch=''"
+        )
+        self.conn.execute(
+            "UPDATE broadcasts SET room_epoch='legacy' WHERE room != '' AND room_epoch=''"
+        )
         # After the column exists, so an older database can take it.
         self.conn.execute("CREATE INDEX IF NOT EXISTS messages_b ON messages(broadcast)")
         self.conn.execute(

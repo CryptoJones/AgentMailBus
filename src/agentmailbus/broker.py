@@ -55,6 +55,7 @@ class Broker:
         self.server = None
         self.pending: dict[str, int] = {}
         self.room_locks: dict[str, list] = {}
+        self.scrypt_sem = asyncio.Semaphore(4)
         self.pruner: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -279,7 +280,10 @@ class Broker:
             await ws.send(dumps({"type": "error", "name": name, "error": "name-taken"}))
             return
         self.owner[name] = relay_id
-        self.store.remove_agent_rooms(name)
+        # A duplicate register from the same live relay keeps its active rooms;
+        # a new owner or fresh registration clears any prior room state.
+        if current != relay_id:
+            self.store.remove_agent_rooms(name)
         self.store.upsert_agent(name, relay_id, harness, True)
         await ws.send(dumps({"type": "registered", "name": name}))
         await self._flush(ws, name)
@@ -292,8 +296,10 @@ class Broker:
         if self.owner.get(name) != relay_id:
             return
         del self.owner[name]
-        self.store.remove_agent_rooms(name)
+        # Requeue any in-flight copy before clearing rooms so queued room copies
+        # are immediately failed rather than lingering as queued.
         self.store.requeue_name(name)
+        self.store.remove_agent_rooms(name)
         self.store.set_online(name, False)
 
     async def _flush(self, ws, name: str) -> bool:
@@ -418,13 +424,22 @@ class Broker:
                 if self.store.agent_room_count(sender) >= MAX_ROOMS_PER_AGENT:
                     await ws.send(dumps({"type": "error", "id": rid, "error": "too-many-rooms"}))
                     return
-                salt_hex, hash_hex = await asyncio.to_thread(hash_room_key, key) if key else ("", "")
+                if key:
+                    async with self.scrypt_sem:
+                        salt_hex, hash_hex = await asyncio.to_thread(hash_room_key, key)
+                else:
+                    salt_hex, hash_hex = "", ""
             else:
                 locked = bool(info["key_hash"])
                 if locked:
-                    if not key or not await asyncio.to_thread(
-                        verify_room_key, key, info["key_salt"], info["key_hash"]
-                    ):
+                    if not key:
+                        await ws.send(dumps({"type": "error", "id": rid, "error": "bad-room-key"}))
+                        return
+                    async with self.scrypt_sem:
+                        ok = await asyncio.to_thread(
+                            verify_room_key, key, info["key_salt"], info["key_hash"]
+                        )
+                    if not ok:
                         await ws.send(dumps({"type": "error", "id": rid, "error": "bad-room-key"}))
                         return
                 elif key:
@@ -576,9 +591,11 @@ class Broker:
                 to_flush.append(name)
         for name in to_flush:
             dest = self.conns.get(self.owner.get(name, ""))
-            if dest is None:
-                continue
-            if room and not self.store.is_room_member(room, name, epoch=epoch):
+            if dest is None or (
+                room and not self.store.is_room_member(room, name, epoch=epoch)
+            ):
+                if room:
+                    self.store.cancel_message(copy_id(cast["salt"], name))
                 continue
             try:
                 await self._flush(dest, name)

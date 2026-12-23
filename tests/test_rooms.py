@@ -798,3 +798,106 @@ def test_mcp_strict_args_bad_type_and_alone_room(capsys) -> None:
         assert "--id" not in str(exc)
     else:
         raise AssertionError("expected relay-down")
+
+    # broadcast and send reject unexpected `room` argument rather than silently ignoring it.
+    for tool_name, extra_args in (
+        ("broadcast", {"text": "secret", "room": "vault"}),
+        ("send", {"to": "beta", "text": "secret", "room": "vault"}),
+    ):
+        bad = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": extra_args},
+            },
+            "alpha",
+            lambda p: (_ for _ in ()).throw(AssertionError(f"unexpected rpc: {p}")),
+        )
+        assert bad["result"]["isError"] is True
+        assert "bad-arguments" in bad["result"]["content"][0]["text"]
+
+
+def test_duplicate_register_keeps_rooms_and_unregister_fails_inflight(tmp_path: Path) -> None:
+    asyncio.run(_dup_reg_and_unregister(tmp_path))
+
+
+async def _dup_reg_and_unregister(tmp_path: Path) -> None:
+    store = BrokerStore(tmp_path / "broker.db")
+    broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+    await broker.start()
+    rec_a, rec_b = Recording(), Recording()
+    try:
+        a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+        b = await _relay(tmp_path, "host-b", "beta", broker.port, rec_b)
+
+        await a[0].local_join_room("alpha", "vault", key="s")
+        await b[0].local_join_room("beta", "vault", key="s")
+        assert store.room_members("vault") == ["alpha", "beta"]
+
+        # Duplicate register from the same live relay must preserve alpha's live rooms.
+        await broker._register(
+            broker.conns["host-a"],
+            "host-a",
+            {"type": "register", "name": "alpha", "harness": "grok"},
+        )
+        assert store.room_members("vault") == ["alpha", "beta"]
+
+        # In-flight delivered room copy becomes failed (not queued) when beta unregisters.
+        cid = str(uuid.uuid4())
+        store.insert_message(cid, "alpha", "beta", "inflight", "next", room="vault", room_epoch=store.room_epoch("vault"))
+        store.claim(cid)
+        assert store.get_message(cid)["state"] == "delivered"
+        await broker._unregister("host-b", {"type": "unregister", "name": "beta"})
+        assert store.get_message(cid)["state"] == "failed"
+        assert store.room_members("vault") == ["alpha"]
+
+        await _stop(*a)
+        await _stop(*b)
+    finally:
+        await broker.stop()
+
+
+def test_migrated_pre_epoch_rows_isolated_from_status_and_flush(tmp_path: Path) -> None:
+    path = tmp_path / "pre_epoch.db"
+    conn = sqlite3.connect(path)
+    mid = str(uuid.uuid4())
+    cid = str(uuid.uuid4())
+    conn.executescript(
+        f"""
+        CREATE TABLE agents (name TEXT PRIMARY KEY, host TEXT NOT NULL, harness TEXT NOT NULL,
+                             online INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+                               from_host TEXT NOT NULL, text TEXT NOT NULL, priority TEXT NOT NULL,
+                               created_at TEXT NOT NULL, state TEXT NOT NULL,
+                               attempts INTEGER NOT NULL DEFAULT 0, not_before TEXT NOT NULL DEFAULT '',
+                               finished_at TEXT NOT NULL DEFAULT '', delivered_at TEXT NOT NULL DEFAULT '',
+                               broadcast TEXT NOT NULL DEFAULT '', room TEXT NOT NULL DEFAULT '');
+        CREATE TABLE broadcasts (id TEXT PRIMARY KEY, sender TEXT NOT NULL, text TEXT NOT NULL,
+                                 priority TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL,
+                                 from_host TEXT NOT NULL DEFAULT '', room TEXT NOT NULL DEFAULT '');
+        INSERT INTO broadcasts VALUES ('{mid}', 'alpha', 'old', 'next', 'salt', '2026-10-01T00:00:00+00:00', 'host-a', 'vault');
+        INSERT INTO messages VALUES ('{cid}', 'alpha', 'beta', 'host-a', 'old', 'next', '2026-10-01T00:00:00+00:00', 'acked', 0, '', '2026-10-01T00:00:01+00:00', '2026-10-01T00:00:00+00:00', '{mid}', 'vault');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    async def _check() -> None:
+        store = BrokerStore(path)
+        assert store.get_message(cid)["room_epoch"] == "legacy"
+        assert store.get_broadcast(mid)["room_epoch"] == "legacy"
+        broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+        await broker.start()
+        rec_a = Recording()
+        try:
+            a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+            await a[0].local_join_room("alpha", "vault")
+            # Re-joining recreated `vault` must NOT leak migrated `legacy` room receipt recipients.
+            st = await a[0].local_status(mid)
+            assert st == {"ok": False, "id": mid, "error": "unknown-message"}
+            await _stop(*a)
+        finally:
+            await broker.stop()
+
+    asyncio.run(_check())
