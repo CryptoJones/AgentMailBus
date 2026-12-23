@@ -6,3 +6,5 @@ Synced with GitHub Issues.
 - [#2](https://github.com/CryptoJones/AgentMailBus/issues/2) Confirm how Orca delivers into a live Grok session.
 - [#4](https://github.com/CryptoJones/AgentMailBus/issues/4) Create the pass entry `agentmailbus/token` on each host. Do not commit the value.
 - [#19](https://github.com/CryptoJones/AgentMailBus/issues/19) Advanced logging: `--verbose`/`--debug` flag, env override, and debug-level traces on the room/message paths (level is hardcoded INFO today; no `log.debug` calls in broker/relay).
+- [#21](https://github.com/CryptoJones/AgentMailBus/issues/21) Fix SIGTERM shutdown: `await stop()` invokes an already-created coroutine (`'coroutine' object is not callable`); shutdown-path-only, pre-existing on main.
+- [#22](https://github.com/CryptoJones/AgentMailBus/issues/22) `dsh`-style liveness is file-existence only — a half-dead session head-of-line-blocks its own inbox behind nack backoff while `who` still shows it online.
