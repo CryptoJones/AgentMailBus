@@ -84,6 +84,38 @@ User units for both are in `deploy/`. Two things about running them under system
 - `pass show` needs an unlocked gpg-agent, which a user service started at boot does not have. Under systemd use `token = "file:~/.config/agentmailbus/token"` (mode 0600) instead, or make sure the agent is unlocked before the unit starts.
 - User units start at login and stop at logout unless you run `loginctl enable-linger $USER` once on that host.
 
+### Windows
+
+The broker and relay are plain Python and run on Windows unchanged. Only the two Linux-flavoured conveniences need a substitute: the `pass` secret loader and the systemd units. The protocol, the WebSocket transport, the LAN allow-list, and the CLI all work the same.
+
+Install Python and the one dependency:
+
+```powershell
+winget install --id Python.Python.3.12
+python -m venv %USERPROFILE%\.local\share\agentmailbus\venv
+%USERPROFILE%\.local\share\agentmailbus\venv\Scripts\pip install -e .
+```
+
+`pass` is a shell script, so on Windows you have two choices:
+
+- Use a token file instead, which needs no `pass` at all. This is the simplest path and the one to prefer on Windows. Generate the token and point the config at it:
+  ```powershell
+  mkdir $HOME\.config\agentmailbus
+  python -c "import secrets,os;open(os.path.expanduser('~/.config/agentmailbus/token'),'w').write(secrets.token_hex(32))"
+  # then in relay.toml / broker.toml set:  token = "file:~/.config/agentmailbus/token"
+  ```
+  The value must be the same on the broker and every relay, so put this one token on all of them.
+- Install GnuPG (`winget install --id GnuPG.GnuPG`) so the bundled `pass` script can decrypt. On Windows this is fiddly: `pass` is a shell script that must run under a shell (Git for Windows' `bash.exe`, not `cmd`), and its `keyboxd`/`gpg-agent` daemons often fail to start across shells, giving `No Keybox daemon running` or a bad sentinel lockfile. If you hit that, the `file:` token above is the reliable alternative. The entry `agentmailbus/token` has to exist in your password store on the host; a Windows store is separate from any Linux one, so create the token there too, and it must match the broker's.
+
+There are no systemd units on Windows. Run the broker and relay as normal processes, for example in a console you leave open, or wrap them in a scheduled task:
+
+```powershell
+copy examples\broker.toml $HOME\.config\agentmailbus\broker.toml
+agentmailbus broker --config $HOME\.config\agentmailbus\broker.toml
+```
+
+The broker's default `pass:agentmailbus/token` value in `examples\broker.toml` will fail on a fresh Windows host until the entry exists; switch it to `file:` for the first run.
+
 A Claude session:
 
 ```bash

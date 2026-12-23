@@ -25,6 +25,7 @@ from agentmailbus.protocol import (
     loads,
 )
 from agentmailbus.registry import load_live, same_binding
+from agentmailbus import sock
 from agentmailbus.store import SeenStore
 from agentmailbus.wsutil import ws_connect
 
@@ -131,20 +132,27 @@ class Relay:
         self.stop.set()
         ws = self.ws
         if ws is not None:
-            await ws.close()
+            # The receive loop that owns this WebSocket may already be torn down
+            # (the connection is lost, or close() races a cancel). A close frame
+            # that cannot be sent is not an error worth propagating.
+            try:
+                await ws.close()
+            except (asyncio.CancelledError, OSError):
+                pass
         if self.unix is not None:
             self.unix.close()
 
     async def _listen(self) -> None:
         private_dir(self.socket_path.parent)
-        if self.socket_path.exists():
+        if sock.HAS_UNIX and self.socket_path.exists():
             if await asyncio.to_thread(_socket_open, self.socket_path):
                 raise SystemExit(f"relay already running at {self.socket_path}")
             self.socket_path.unlink()
-        self.unix = await asyncio.start_unix_server(
-            self._client, path=str(self.socket_path), limit=MAX_FRAME
+        self.unix = await sock.start_server(
+            self._client, str(self.socket_path), limit=MAX_FRAME
         )
-        os.chmod(self.socket_path, 0o600)
+        if sock.HAS_UNIX:
+            os.chmod(self.socket_path, 0o600)
 
     async def _session(self, ws) -> None:
         self.ws = ws
@@ -599,12 +607,8 @@ class Relay:
 
 
 def _socket_open(path: Path) -> bool:
-    import socket
-
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.2)
-            sock.connect(str(path))
-        return True
+        with sock.connect(str(path), timeout=0.2):
+            return True
     except OSError:
         return False

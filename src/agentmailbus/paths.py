@@ -27,6 +27,16 @@ def private_dir(path: Path) -> Path:
         if cursor.parent == cursor:
             break
         cursor = cursor.parent
+    if os.name == "nt":
+        # Windows has no Unix modes and no O_DIRECTORY; mkdir already gives the
+        # owner full control through the inherited ACL. Just create the path.
+        for component in reversed(missing):
+            try:
+                component.mkdir()
+            except FileExistsError:
+                if not component.is_dir():
+                    raise NotADirectoryError(str(component)) from None
+        return path
     for component in reversed(missing):
         try:
             component.mkdir(mode=0o700)
@@ -46,6 +56,16 @@ def private_dir(path: Path) -> Path:
         finally:
             os.close(fd)
     return path
+
+
+def home_dir() -> Path:
+    """The user's home directory, honouring $HOME when it is set.
+
+    pathlib.Path.home() uses USERPROFILE on Windows and ignores $HOME, so a caller
+    that sets $HOME to isolate state would otherwise be looked for in the wrong
+    place. Prefer an explicit $HOME, then fall back to Path.home()."""
+    raw = os.environ.get("HOME", "")
+    return Path(raw).expanduser() if raw else Path.home()
 
 
 def data_dir() -> Path:

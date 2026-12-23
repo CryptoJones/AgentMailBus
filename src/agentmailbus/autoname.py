@@ -49,8 +49,11 @@ def config_host(path: Path) -> str:
 def sessions_dir() -> Path:
     """Claude Code keeps its state under CLAUDE_CONFIG_DIR when that is set. The MCP
     server inherits the session's environment, so it looks where the session wrote."""
+    from agentmailbus.paths import home_dir
+
     base = os.environ.get("CLAUDE_CONFIG_DIR")
-    return ((Path(base).expanduser() if base else Path.home() / ".claude") / "sessions").absolute()
+    home = Path(base).expanduser() if base else home_dir()
+    return (home / ".claude" / "sessions").absolute()
 
 
 def read_session(pid: int, wait: float = 3.0, directory: Path | None = None) -> dict:
@@ -278,8 +281,6 @@ class registry_lock:
         self.locked = False
 
     def __enter__(self) -> "registry_lock":
-        import fcntl
-
         from agentmailbus.paths import private_dir
 
         private_dir(self.directory)
@@ -291,7 +292,7 @@ class registry_lock:
         try:
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _lock_exclusive(fd)
                     self.locked = True
                     break
                 except BlockingIOError:
@@ -307,13 +308,46 @@ class registry_lock:
         return self
 
     def __exit__(self, *exc) -> None:
-        import fcntl
-
         if self.fd < 0:
             return
         if self.locked:
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            try:
+                _unlock_exclusive(self.fd)
+            except OSError:
+                pass
         os.close(self.fd)
+
+
+def _lock_exclusive(fd: int) -> None:
+    """Take an exclusive, non-blocking advisory lock on the open descriptor `fd`.
+    Raises BlockingIOError if another process holds it, OSError if the filesystem
+    cannot lock at all."""
+    if os.name == "nt":
+        import msvcrt
+        import errno
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLOCK, 33):
+                raise BlockingIOError from exc
+            raise
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_exclusive(fd: int) -> None:
+    """Release the advisory lock taken by _lock_exclusive on `fd`."""
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def sweep_dead(directory: Path) -> int:
@@ -322,7 +356,10 @@ def sweep_dead(directory: Path) -> int:
     many went."""
     from agentmailbus.registry import pid_alive
 
-    gone = 0
+    # Collect the paths to remove, then delete them after the directory has
+    # stopped being enumerated, so a delete never runs while the glob iterator
+    # still holds the directory open.
+    dead: list[Path] = []
     for path in directory.glob("*.json"):
         try:
             data = json.loads(path.read_text())
@@ -332,14 +369,14 @@ def sweep_dead(directory: Path) -> int:
         except (OSError, ValueError, TypeError, OverflowError):
             continue
         if owner > 0 and (not pid_alive(owner) or reused(owner, data.get("proc_start"), data["harness"])):
-            path.unlink(missing_ok=True)
-            gone += 1
+            dead.append(path)
     for path in directory.glob(".*.json.*.tmp"):
         try:
             writer = int(path.name.rsplit(".", 2)[-2])
         except (ValueError, IndexError):
             continue
         if not pid_alive(writer):
-            path.unlink(missing_ok=True)
-            gone += 1
-    return gone
+            dead.append(path)
+    for path in dead:
+        path.unlink(missing_ok=True)
+    return len(dead)

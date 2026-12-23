@@ -1138,7 +1138,10 @@ def test_wake_creation_survives_a_close_error(tmp_path: Path, monkeypatch: pytes
     assert [n for n in os.listdir(tmp_path) if n.endswith(".tmp")] == []
 
 
-not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root can open a 0400 file read-write")
+# os.geteuid is POSIX-only; on Windows there is no root, so the skip never applies.
+not_root = pytest.mark.skipif(
+    os.name != "nt" and os.geteuid() == 0, reason="root can open a 0400 file read-write"
+)
 
 
 @not_root

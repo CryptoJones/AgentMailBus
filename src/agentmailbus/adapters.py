@@ -22,7 +22,8 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
-from agentmailbus.paths import private_dir
+from agentmailbus import sock
+from agentmailbus.paths import home_dir, private_dir
 
 # Claude Code listens on this socket. The frame matches the protocol verified
 # 2026-10-03: an auth line, then a user line. The peer token file is
@@ -63,7 +64,10 @@ def peer_token(sock_path: str, pid: int, sessions_dir: object = None) -> str | N
     """The session's peer token. `sessions_dir` is where the session keeps its
     records, when its binding says (CLAUDE_CONFIG_DIR moves it); else ~/.claude."""
     digest = hashlib.sha256(sock_path.encode()).hexdigest()
-    base = Path(sessions_dir) if isinstance(sessions_dir, str) and os.path.isabs(sessions_dir) else Path.home() / ".claude" / "sessions"
+    if isinstance(sessions_dir, str) and os.path.isabs(sessions_dir):
+        base = Path(sessions_dir)
+    else:
+        base = home_dir() / ".claude" / "sessions"
     path = base / f"{pid}.{digest}.key"
     try:
         data = json.loads(path.read_text())
@@ -122,12 +126,10 @@ def deliver_claude(binding: dict, message: dict) -> bool:
     sock_path = binding.get("socket") or claude_socket(int(binding["pid"]))
     frames = claude_frames(binding, message)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(sock_path)
+        with sock.connect(sock_path, timeout=5) as s:
             for frame in frames:
-                sock.sendall(frame)
-            sock.shutdown(socket.SHUT_WR)
+                s.sendall(frame)
+            s.shutdown(socket.SHUT_WR)
     except OSError:
         return False
     return True
@@ -293,7 +295,7 @@ def _leaf_problem(path: Path) -> str:
         if not stat.S_ISREG(mode):
             return "is not a regular file"
         if not _access(path, os.R_OK | os.W_OK):
-            repairable = st.st_uid == os.geteuid() and st.st_size == 0 and not stat.S_IMODE(mode) & 0o222
+            repairable = _owner_is_me(st) and st.st_size == 0 and not stat.S_IMODE(mode) & 0o222
             if repairable:
                 must_write_dir = True  # the repair is an unlink and a new file
             else:
@@ -586,7 +588,16 @@ def _create_in_place(path: Path) -> _Ident | None:
 def _set_mode(fd: int, path: Path) -> _Ident:
     """0600 through the descriptor, then read back: a filesystem that does not
     store modes, or ignores the change, keeps its own and is logged. Returns the
-    file's identity for a later removal."""
+    file's identity for a later removal. Windows has no fchmod and no Unix modes;
+    the file inherits the owner's ACL from the directory, so the mode step is
+    skipped there."""
+    if os.name == "nt":
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            log.warning("cannot read back %s: %s", path, _errname(exc))
+            return _UNKNOWN
+        return (st.st_dev, st.st_ino)
     try:
         os.fchmod(fd, 0o600)
     except OSError as exc:
@@ -620,7 +631,7 @@ def _remove_dead(path: Path, ident: _Ident | None) -> bool:
     if not stat.S_ISREG(there.st_mode) or (ident is not None and (there.st_dev, there.st_ino) != ident):
         log.warning("%s was replaced while it was being made; left alone", path)
         return False
-    if there.st_uid != os.geteuid():
+    if not _owner_is_me(there):
         log.warning("%s belongs to another user; left alone", path)
         return False
     if there.st_size:
@@ -645,6 +656,15 @@ def _close(fd: int) -> None:
         log.warning("close failed: %s", _errname(exc))
 
 
+def _owner_is_me(st) -> bool:
+    """True when the file's owner is the current user. Windows has no Unix uids;
+    os.geteuid does not exist there, and st_uid is always 0, so the ownership check
+    is meaningless and is treated as satisfied."""
+    if os.name == "nt":
+        return True
+    return st.st_uid == os.geteuid()
+
+
 def _errname(exc: OSError) -> str:
     return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
 
@@ -666,11 +686,9 @@ def deliver_dsh(binding: dict, message: dict) -> bool:
         frame["broadcast"] = message["broadcast"]
     payload = _line(frame)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(binding["socket"])
-            sock.sendall(payload)
-            sock.shutdown(socket.SHUT_WR)
+        with sock.connect(binding["socket"], timeout=5) as s:
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
     except OSError:
         return False
     return True
@@ -688,11 +706,9 @@ def deliver_opencode(binding: dict, message: dict) -> bool:
     if not isinstance(sock_path, str) or not sock_path:
         return False
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
-            sock.connect(sock_path)
-            sock.sendall(opencode_frame(message))
-            sock.shutdown(socket.SHUT_WR)
+        with sock.connect(sock_path, timeout=5) as s:
+            s.sendall(opencode_frame(message))
+            s.shutdown(socket.SHUT_WR)
     except OSError:
         return False
     return True
