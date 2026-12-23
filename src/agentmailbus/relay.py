@@ -20,6 +20,7 @@ from agentmailbus.protocol import (
     check_name,
     check_priority,
     check_recipient,
+    check_room_key,
     check_text,
     dumps,
     loads,
@@ -421,6 +422,41 @@ class Relay:
         except Exception:
             log.warning("%s failed for %s", kind, mid)
 
+    async def _ensure_registered(self, sender: str) -> None:
+        live = load_live(self.registry)
+        if sender not in live:
+            raise LocalError("sender-offline")
+        if self.ws is None:
+            raise LocalError("broker-down")
+        why = ""
+        if sender not in self.registered:
+            why = await self._register(live[sender])
+        if sender not in self.registered:
+            # Say why, so a refusal that waiting cannot fix (name-taken) is told apart.
+            raise LocalError("not-registered", why)
+
+    async def _broker_request(self, key: str, payload: dict, timeout: float = 15.0) -> dict:
+        if self.ws is None:
+            raise LocalError("broker-down")
+        if key in self.waiters:
+            # The same id is already on the wire; a second caller would steal its reply.
+            raise LocalError("in-flight")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self.waiters[key] = fut
+        try:
+            async with self.send_lock:
+                await self.ws.send(dumps(payload))
+        except Exception:
+            # Nothing reached the broker; the id must not stay marked in flight.
+            self.waiters.pop(key, None)
+            raise LocalError("broker-down") from None
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self.waiters.pop(key, None)
+            raise LocalError("timeout") from None
+
     async def local_send(
         self,
         sender: str,
@@ -435,46 +471,18 @@ class Relay:
         text = check_text(text)
         priority = check_priority(priority)
         mid = check_id(mid) if mid else str(uuid.uuid4())
-        live = load_live(self.registry)
-        if sender not in live:
-            raise LocalError("sender-offline")
-        if self.ws is None:
-            raise LocalError("broker-down")
-        why = ""
-        if sender not in self.registered:
-            why = await self._register(live[sender])
-        if sender not in self.registered:
-            # Say why, so a refusal that waiting cannot fix (name-taken) is told apart.
-            raise LocalError("not-registered", why)
-        if mid in self.waiters:
-            # The same id is already on the wire; a second caller would steal its reply.
-            raise LocalError("in-flight")
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        self.waiters[mid] = fut
-        try:
-            async with self.send_lock:
-                await self.ws.send(
-                    dumps(
-                        {
-                            "type": "send",
-                            "id": mid,
-                            "from": sender,
-                            "to": recipient,
-                            "text": text,
-                            "priority": priority,
-                        }
-                    )
-                )
-        except Exception:
-            # Nothing reached the broker; the id must not stay marked in flight.
-            self.waiters.pop(mid, None)
-            raise LocalError("broker-down") from None
-        try:
-            msg = await asyncio.wait_for(fut, 15)
-        except asyncio.TimeoutError:
-            self.waiters.pop(mid, None)
-            raise LocalError("timeout") from None
+        await self._ensure_registered(sender)
+        msg = await self._broker_request(
+            mid,
+            {
+                "type": "send",
+                "id": mid,
+                "from": sender,
+                "to": recipient,
+                "text": text,
+                "priority": priority,
+            },
+        )
         if msg.get("type") != "accepted":
             if msg.get("error") == "not-your-agent":
                 # The broker does not count this relay as the owner (the link or the
@@ -488,6 +496,105 @@ class Relay:
             if type(msg.get("more")) is int:
                 out["more"] = msg["more"]
         return out
+
+    async def local_join_room(self, sender: str, room: str, key: str = "") -> dict:
+        sender = check_name(sender, "from")
+        room = check_name(room, "room")
+        key = check_room_key(key)
+        await self._ensure_registered(sender)
+        rid = str(uuid.uuid4())
+        msg = await self._broker_request(
+            rid,
+            {"type": "join_room", "id": rid, "from": sender, "room": room, "key": key},
+        )
+        if msg.get("type") != "joined_room":
+            if msg.get("error") == "not-your-agent":
+                self.registered.pop(sender, None)
+            return {"ok": False, "error": msg.get("error", "join-failed")}
+        members = msg.get("members")
+        return {
+            "ok": True,
+            "room": msg.get("room", room),
+            "locked": bool(msg.get("locked")),
+            "members": [m for m in members if isinstance(m, str)] if isinstance(members, list) else [],
+        }
+
+    async def local_leave_room(self, sender: str, room: str) -> dict:
+        sender = check_name(sender, "from")
+        room = check_name(room, "room")
+        await self._ensure_registered(sender)
+        rid = str(uuid.uuid4())
+        msg = await self._broker_request(
+            rid,
+            {"type": "leave_room", "id": rid, "from": sender, "room": room},
+        )
+        if msg.get("type") != "left_room":
+            if msg.get("error") == "not-your-agent":
+                self.registered.pop(sender, None)
+            return {"ok": False, "error": msg.get("error", "leave-failed")}
+        return {
+            "ok": True,
+            "room": msg.get("room", room),
+            "was_member": bool(msg.get("was_member")),
+        }
+
+    async def local_room_send(
+        self,
+        sender: str,
+        room: str,
+        text: str,
+        priority: str = "next",
+        mid: str | None = None,
+    ) -> dict:
+        sender = check_name(sender, "from")
+        room = check_name(room, "room")
+        text = check_text(text)
+        priority = check_priority(priority)
+        mid = check_id(mid) if mid else str(uuid.uuid4())
+        await self._ensure_registered(sender)
+        msg = await self._broker_request(
+            mid,
+            {
+                "type": "room_send",
+                "id": mid,
+                "from": sender,
+                "room": room,
+                "text": text,
+                "priority": priority,
+            },
+        )
+        if msg.get("type") != "accepted":
+            if msg.get("error") == "not-your-agent":
+                self.registered.pop(sender, None)
+            return {"ok": False, "id": mid, "error": msg.get("error", "rejected")}
+        names = msg.get("recipients")
+        out = {
+            "ok": True,
+            "id": mid,
+            "room": msg.get("room", room),
+            "waiting": bool(msg.get("waiting")),
+            "recipients": [n for n in names if isinstance(n, str)] if isinstance(names, list) else [],
+        }
+        if type(msg.get("more")) is int:
+            out["more"] = msg["more"]
+        return out
+
+    async def local_list_rooms(self, sender: str = "") -> dict:
+        payload: dict = {"type": "list_rooms", "id": str(uuid.uuid4())}
+        if sender:
+            sender = check_name(sender, "from")
+            await self._ensure_registered(sender)
+            payload["from"] = sender
+        msg = await self._broker_request(payload["id"], payload, timeout=5.0)
+        if msg.get("type") != "rooms":
+            if sender and msg.get("error") == "not-your-agent":
+                self.registered.pop(sender, None)
+            return {"ok": False, "error": msg.get("error", "rooms-failed")}
+        rooms = msg.get("rooms")
+        return {
+            "ok": True,
+            "rooms": [r for r in rooms if isinstance(r, dict)] if isinstance(rooms, list) else [],
+        }
 
     async def local_status(self, message_id) -> dict:
         """Ask the broker where one message stands, per recipient."""
@@ -517,6 +624,7 @@ class Relay:
             "id": message_id,
             "kind": msg.get("kind"),
             "broadcast": msg.get("broadcast") or "",
+            "room": msg.get("room") or "",
             "from": msg.get("from"),
             "created_at": msg.get("created_at"),
             "recipients": [r for r in msg.get("recipients") or [] if isinstance(r, dict)]
@@ -561,6 +669,31 @@ class Relay:
                     msg.get("id") or None,
                 )
                 out["op"] = "send"
+            elif op == "join_room":
+                out = await self.local_join_room(
+                    str(msg.get("from") or ""),
+                    str(msg.get("room") or ""),
+                    msg["key"] if "key" in msg else "",
+                )
+                out["op"] = "join_room"
+            elif op == "leave_room":
+                out = await self.local_leave_room(
+                    str(msg.get("from") or ""),
+                    str(msg.get("room") or ""),
+                )
+                out["op"] = "leave_room"
+            elif op == "room_send":
+                out = await self.local_room_send(
+                    str(msg.get("from") or ""),
+                    str(msg.get("room") or ""),
+                    msg.get("text"),
+                    msg.get("priority"),
+                    msg.get("id") or None,
+                )
+                out["op"] = "room_send"
+            elif op == "list_rooms":
+                out = await self.local_list_rooms(str(msg.get("from") or ""))
+                out["op"] = "list_rooms"
             elif op == "who":
                 out = await self.local_who()
                 out["op"] = "who"

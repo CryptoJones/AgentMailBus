@@ -18,6 +18,7 @@ from agentmailbus.protocol import (
     check_id,
     check_name,
     check_priority,
+    check_room_key,
     check_text,
 )
 
@@ -80,6 +81,78 @@ BROADCAST_TOOL = {
 }
 
 
+JOIN_ROOM_TOOL = {
+    "name": "join_room",
+    "description": (
+        "Join or create a private room/channel so you receive all messages sent to it by other members. "
+        "Supply `key` to create a locked room or join an existing locked room."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "room": {"type": "string", "description": "Room name, such as task-auth."},
+            "key": {
+                "type": "string",
+                "description": "Optional room secret/key. Required when joining an existing locked room.",
+            },
+        },
+        "required": ["room"],
+        "additionalProperties": False,
+    },
+}
+
+
+LEAVE_ROOM_TOOL = {
+    "name": "leave_room",
+    "description": "Leave a private room/channel so you no longer receive messages sent to it.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "room": {"type": "string", "description": "Room name to leave."},
+        },
+        "required": ["room"],
+        "additionalProperties": False,
+    },
+}
+
+
+ROOM_SEND_TOOL = {
+    "name": "room_send",
+    "description": (
+        "Send one message to every online member of a private room/channel except you. "
+        "You must join the room first with join_room. Each recipient sees it marked with the room name. "
+        "A failure names the message id it used and says whether to retry with that id "
+        "or to send a new message."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "room": {"type": "string", "description": "Target room name, such as task-auth."},
+            "text": {"type": "string"},
+            "priority": SEND_TOOL["inputSchema"]["properties"]["priority"],
+            "id": SEND_TOOL["inputSchema"]["properties"]["id"],
+        },
+        "required": ["room", "text"],
+        "additionalProperties": False,
+    },
+}
+
+
+LIST_ROOMS_TOOL = {
+    "name": "list_rooms",
+    "description": "List open rooms and any locked rooms you have joined, along with their online members.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+}
+
+
+ROOM_OP_TOOLS = {"join_room", "leave_room", "list_rooms"}
+ALL_TOOLS = (SEND_TOOL, BROADCAST_TOOL, JOIN_ROOM_TOOL, LEAVE_ROOM_TOOL, ROOM_SEND_TOOL, LIST_ROOMS_TOOL)
+
+
 class _Eof:
     pass
 
@@ -110,11 +183,7 @@ def handle_request(msg: dict, sender: str | None, rpc) -> dict | None:
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
-        tools = (
-            [_named_tool(SEND_TOOL, sender), _named_tool(BROADCAST_TOOL, sender)]
-            if sender is not None
-            else []
-        )
+        tools = [_named_tool(tool, sender) for tool in ALL_TOOLS] if sender is not None else []
         return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
     if method == "tools/call":
         return _call(mid, params, sender, rpc)
@@ -131,13 +200,71 @@ def _named_tool(tool: dict, sender: str) -> dict:
     return {**tool, "description": f"Your name on the bus is {sender}. " + tool["description"]}
 
 
+def _call_room_op(mid, tool: str, args: dict, sender: str, rpc) -> dict:
+    try:
+        if tool == "join_room":
+            room = check_name(args.get("room"), "room")
+            key = check_room_key(args.get("key"))
+            payload = {"op": "join_room", "from": sender, "room": room, "key": key}
+        elif tool == "leave_room":
+            room = check_name(args.get("room"), "room")
+            payload = {"op": "leave_room", "from": sender, "room": room}
+        else:
+            if args:
+                return _tool_error(mid, "bad-arguments")
+            payload = {"op": "list_rooms", "from": sender}
+    except ProtocolError as exc:
+        hint = COMMON_HINTS.get(exc.code) or MCP_HINTS.get(exc.code)
+        return _tool_error(mid, f"{exc.code}: {hint}" if hint else exc.code)
+    try:
+        result = rpc(payload)
+    except (OSError, ProtocolError, ValueError) as exc:
+        log.warning("relay call failed: %s", type(exc).__name__)
+        return _tool_error(mid, "relay-down: this host's relay could not be reached")
+    if not isinstance(result, dict) or not result.get("ok"):
+        code = str(result.get("error") or f"{tool}-failed") if isinstance(result, dict) else f"{tool}-failed"
+        reason = str(result.get("reason") or "") if isinstance(result, dict) else ""
+        if code == "not-registered" and reason:
+            hint = REFUSALS.get(reason, f"the broker refused the name ({reason}); the relay log has details")
+        else:
+            hint = MCP_HINTS.get(code) or COMMON_HINTS.get(code)
+        return _tool_error(mid, f"{code}: {hint}" if hint else code)
+    if tool == "join_room":
+        members = result.get("members") or []
+        lock_note = " (locked)" if result.get("locked") else ""
+        text = f"joined room {result.get('room', payload['room'])}{lock_note}; members: {', '.join(members)}"
+    elif tool == "leave_room":
+        verb = "left" if result.get("was_member") else "not in"
+        text = f"{verb} room {result.get('room', payload['room'])}"
+    else:
+        rooms = result.get("rooms") or []
+        if not rooms:
+            text = "no visible rooms"
+        else:
+            lines = []
+            for r in rooms:
+                flags = []
+                if r.get("locked"):
+                    flags.append("locked")
+                if r.get("joined"):
+                    flags.append("joined")
+                flag_txt = f" [{', '.join(flags)}]" if flags else ""
+                members = ", ".join(r.get("members") or [])
+                lines.append(f"{r['name']}{flag_txt}: {members}")
+            text = "\n".join(lines)
+    return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}}
+
+
 def _call(mid, params: dict, sender: str | None, rpc) -> dict:
     tool = params.get("name")
-    if sender is None or tool not in {"send", "broadcast"}:
+    valid_tools = {"send", "broadcast", "room_send"} | ROOM_OP_TOOLS
+    if sender is None or tool not in valid_tools:
         return _tool_error(mid, "unknown-tool")
     args = params.get("arguments")
     if not isinstance(args, dict):
         return _tool_error(mid, "bad-arguments")
+    if tool in ROOM_OP_TOOLS:
+        return _call_room_op(mid, tool, args, sender, rpc)
     try:
         msg_id = check_id(args["id"]) if args.get("id") else str(uuid.uuid4())
     except ProtocolError as exc:
@@ -158,19 +285,34 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
                 f"bad-name (message id {msg_id}; this attempt sent nothing): send takes one name, "
                 "use the broadcast tool to reach every agent",
             )
-        recipient = BROADCAST if tool == "broadcast" else check_name(args.get("to"), "to")
+        room = ""
+        recipient = ""
+        if tool == "room_send":
+            room = check_name(args.get("room"), "room")
+        else:
+            recipient = BROADCAST if tool == "broadcast" else check_name(args.get("to"), "to")
         text = check_text(args.get("text"))
         priority = check_priority(args.get("priority"))
     except ProtocolError as exc:
         return _tool_error(mid, named_error(exc.code, msg_id))
-    payload = {
-        "op": "send",
-        "id": msg_id,
-        "from": sender,
-        "to": recipient,
-        "text": text,
-        "priority": priority,
-    }
+    if tool == "room_send":
+        payload = {
+            "op": "room_send",
+            "id": msg_id,
+            "from": sender,
+            "room": room,
+            "text": text,
+            "priority": priority,
+        }
+    else:
+        payload = {
+            "op": "send",
+            "id": msg_id,
+            "from": sender,
+            "to": recipient,
+            "text": text,
+            "priority": priority,
+        }
     try:
         result = rpc(payload)
     except (OSError, ProtocolError, ValueError) as exc:
@@ -181,13 +323,16 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
         code = str(result.get("error") or "send-failed") if isinstance(result, dict) else "send-failed"
         reason = str(result.get("reason") or "") if isinstance(result, dict) else ""
         return _tool_error(mid, named_error(code, msg_id, reason=reason))
-    if tool == "broadcast":
+    if tool in {"broadcast", "room_send"}:
         names = result.get("recipients") or []
         who = ", ".join(names) if names else "reached nobody"
         more = result.get("more")
         if isinstance(more, int) and more > 0:
             who += f" and {more} more"
-        line = f"{result.get('id', msg_id)} broadcast to {len(names) + (more or 0)}: {who}"
+        if tool == "room_send":
+            line = f"{result.get('id', msg_id)} room {result.get('room', room)} sent to {len(names) + (more or 0)}: {who}"
+        else:
+            line = f"{result.get('id', msg_id)} broadcast to {len(names) + (more or 0)}: {who}"
     else:
         state = "queued" if result.get("waiting") else "accepted"
         line = f"{result.get('id', msg_id)} {state}"
@@ -205,6 +350,7 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
 TERMINAL = {
     "delivery-failed", "id-conflict", "unknown-agent",
     "bad-name", "bad-text", "empty-text", "too-large", "bad-priority",
+    "bad-room-key", "room-key-conflict", "too-many-rooms",
 }
 
 
@@ -213,12 +359,16 @@ TERMINAL = {
 # frame), or, for not-your-agent, refused by the broker before storing it. The same id is still the right
 # retry. An earlier attempt with the same id may have got through, so the wording
 # speaks of this attempt only.
-NOT_SENT = {"sender-offline", "not-registered", "not-your-agent"}
+NOT_SENT = {"sender-offline", "not-registered", "not-your-agent", "not-in-room"}
 
 # Said whoever is asking, since the code alone does not say what happened.
 COMMON_HINTS = {
     "not-your-agent": "the broker does not count this host's relay as the name's owner right now (the broker link "
     "or the name's binding changed during the send); the relay registers the name again on the next try",
+    "not-in-room": "this agent is not a member of that room; join it with join_room first, then retry",
+    "bad-room-key": "the room key is missing, invalid, or does not match the room's key",
+    "room-key-conflict": "that room already exists as an open room without a key; join without a key or pick a new room name",
+    "too-many-rooms": "this agent is in the maximum number of rooms; leave another room first",
 }
 
 # What to do about a refusal, for the codes where the code alone does not say.

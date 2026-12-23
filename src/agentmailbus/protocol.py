@@ -9,6 +9,8 @@ from typing import Any
 
 MAX_TEXT = 32_000
 MAX_FRAME = 256 * 1024
+MAX_ROOM_KEY = 256
+MAX_ROOMS_PER_AGENT = 100
 PRIORITIES = ("next", "now", "later")
 HARNESSES = ("claude", "dsh", "grok", "opencode", "orca")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -108,4 +110,17 @@ def check_priority(value: object) -> str:
 def check_harness(value: object) -> str:
     if not isinstance(value, str) or value not in HARNESSES:
         raise ProtocolError("bad-harness")
+    return value
+
+
+def check_room_key(value: object) -> str:
+    """Optional secret for a private room. Empty or None means an open room."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or "\0" in value or value.strip() == "" or len(value) > MAX_ROOM_KEY:
+        raise ProtocolError("bad-room-key")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProtocolError("bad-room-key") from exc
     return value

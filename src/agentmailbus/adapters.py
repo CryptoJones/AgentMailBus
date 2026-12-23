@@ -85,9 +85,20 @@ def _attr(value: object) -> str:
     return re.sub(r'[^A-Za-z0-9-]', "", str(value))
 
 
+def _name_attr(value: object) -> str:
+    """A bus name (agent or room) sanitized for an XML attribute."""
+    return re.sub(r'[^A-Za-z0-9._-]', "", str(value))
+
+
 def wrapped(message: dict) -> str:
     """The message as a session reads it: the text inside a tag that names the
     sender, which the text itself cannot close or forge."""
+    if message.get("room"):
+        extra = ' room="{}"'.format(_name_attr(message["room"]))
+    elif message.get("broadcast"):
+        extra = ' broadcast="{}"'.format(_attr(message["broadcast"]))
+    else:
+        extra = ""
     return (
         '<cross-session-message from="{host}" from-name="{name}" from-mode="agentmailbus"{extra}>\n'
         "{text}\n"
@@ -95,7 +106,7 @@ def wrapped(message: dict) -> str:
     ).format(
         host=message.get("from_host") or "agentmailbus",
         name=message["from"],
-        extra=' broadcast="{}"'.format(_attr(message["broadcast"])) if message.get("broadcast") else "",
+        extra=extra,
         text=escape_text(message["text"]),
     )
 
@@ -404,7 +415,9 @@ def deliver_wake(binding: dict, message: dict) -> bool:
         "ts": message.get("created_at") or message.get("ts") or "",
         "text": message["text"],
     }
-    if message.get("broadcast"):
+    if message.get("room"):
+        record["room"] = message["room"]
+    elif message.get("broadcast"):
         record["broadcast"] = message["broadcast"]
     line = json.dumps(record, ensure_ascii=False)
     with _wake_lock(path):
@@ -662,7 +675,9 @@ def deliver_dsh(binding: dict, message: dict) -> bool:
         "from_host": message.get("from_host") or "",
         "text": message["text"],
     }
-    if message.get("broadcast"):
+    if message.get("room"):
+        frame["room"] = message["room"]
+    elif message.get("broadcast"):
         frame["broadcast"] = message["broadcast"]
     payload = _line(frame)
     try:

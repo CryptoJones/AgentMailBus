@@ -45,7 +45,24 @@ def _receipt_row(row) -> dict:
     out["delivered_at"] = str(out.get("delivered_at") or "").split("/", 1)[0]
     out.pop("from_host", None)
     out.pop("broadcast", None)
+    out.pop("room", None)
     return out
+
+
+def _hash_room_key(key: str, salt: bytes | None = None) -> tuple[str, str]:
+    salt_bytes = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.scrypt(key.encode("utf-8"), salt=salt_bytes, n=16384, r=8, p=1, dklen=32)
+    return salt_bytes.hex(), digest.hex()
+
+
+def _verify_room_key(key: str, salt_hex: str, hash_hex: str) -> bool:
+    if not key or not salt_hex or not hash_hex:
+        return False
+    try:
+        _, candidate = _hash_room_key(key, bytes.fromhex(salt_hex))
+    except ValueError:
+        return False
+    return hmac.compare_digest(candidate, hash_hex)
 
 
 def backoff(attempts: int) -> float:
@@ -91,7 +108,8 @@ class BrokerStore:
                 not_before TEXT NOT NULL DEFAULT '',
                 finished_at TEXT NOT NULL DEFAULT '',
                 delivered_at TEXT NOT NULL DEFAULT '',
-                broadcast TEXT NOT NULL DEFAULT ''
+                broadcast TEXT NOT NULL DEFAULT '',
+                room TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS messages_q ON messages(recipient, state);
             CREATE TABLE IF NOT EXISTS meta (
@@ -105,8 +123,22 @@ class BrokerStore:
                 priority TEXT NOT NULL,
                 salt TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                from_host TEXT NOT NULL DEFAULT ''
+                from_host TEXT NOT NULL DEFAULT '',
+                room TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS rooms (
+                name TEXT PRIMARY KEY,
+                key_salt TEXT NOT NULL DEFAULT '',
+                key_hash TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS room_members (
+                room TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY (room, agent)
+            );
+            CREATE INDEX IF NOT EXISTS room_members_agent ON room_members(agent);
             """
         )
         self._migrate()
@@ -136,6 +168,8 @@ class BrokerStore:
         )
         if "broadcast" not in cols:
             self.conn.execute("ALTER TABLE messages ADD COLUMN broadcast TEXT NOT NULL DEFAULT ''")
+        if "room" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN room TEXT NOT NULL DEFAULT ''")
         bcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(broadcasts)")}
         if "from_host" not in bcols:
             # The sending relay, so receipts can tell it from the recipients' relays
@@ -147,6 +181,8 @@ class BrokerStore:
                     (SELECT from_host FROM messages WHERE broadcast=broadcasts.id ORDER BY rowid LIMIT 1), '')
                 """
             )
+        if "room" not in bcols:
+            self.conn.execute("ALTER TABLE broadcasts ADD COLUMN room TEXT NOT NULL DEFAULT ''")
         # After the column exists, so an older database can take it.
         self.conn.execute("CREATE INDEX IF NOT EXISTS messages_b ON messages(broadcast)")
         self.conn.execute(
@@ -158,6 +194,8 @@ class BrokerStore:
     def startup(self) -> None:
         self.conn.execute("UPDATE messages SET state='queued' WHERE state='delivered'")
         self.conn.execute("UPDATE agents SET online=0")
+        self.conn.execute("DELETE FROM room_members")
+        self.conn.execute("DELETE FROM rooms")
         self.conn.commit()
 
     def upsert_agent(self, name: str, host: str, harness: str, online: bool) -> None:
@@ -205,15 +243,16 @@ class BrokerStore:
         text: str,
         priority: str,
         broadcast: str = "",
+        room: str = "",
     ) -> None:
         """The broker stamps the time. Nothing the sender supplies decides the order.
         `broadcast` is the broadcast id when this row is one recipient's copy."""
         self.conn.execute(
             """
-            INSERT INTO messages(id, sender, recipient, from_host, text, priority, created_at, state, broadcast)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+            INSERT INTO messages(id, sender, recipient, from_host, text, priority, created_at, state, broadcast, room)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
             """,
-            (mid, sender, recipient, self.host_of(sender), text, priority, _now(), broadcast),
+            (mid, sender, recipient, self.host_of(sender), text, priority, _now(), broadcast, room),
         )
         self.conn.commit()
 
@@ -221,12 +260,12 @@ class BrokerStore:
         row = self.conn.execute("SELECT * FROM broadcasts WHERE id=?", (broadcast_id,)).fetchone()
         return None if row is None else dict(row)
 
-    def insert_broadcast(self, broadcast_id: str, sender: str, text: str, priority: str) -> dict:
-        """Record a broadcast before any copy is made, so its id and sender are
-        reserved even when it reaches nobody, and a retry reuses its text."""
+    def insert_broadcast(self, broadcast_id: str, sender: str, text: str, priority: str, room: str = "") -> dict:
+        """Record a broadcast or room send before any copy is made, so its id and sender
+        are reserved even when it reaches nobody, and a retry reuses its text."""
         self.conn.execute(
-            "INSERT INTO broadcasts(id, sender, text, priority, salt, created_at, from_host) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (broadcast_id, sender, text, priority, self.broadcast_salt(broadcast_id, sender), _now(), self.host_of(sender)),
+            "INSERT INTO broadcasts(id, sender, text, priority, salt, created_at, from_host, room) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (broadcast_id, sender, text, priority, self.broadcast_salt(broadcast_id, sender), _now(), self.host_of(sender), room),
         )
         self.conn.commit()
         row = self.get_broadcast(broadcast_id)
@@ -264,12 +303,13 @@ class BrokerStore:
         `only` keeps the rows for those recipients. None once the broker has no
         record of it (never sent, or pruned after retention_days)."""
         cols = "recipient, sender, from_host, state, attempts, created_at, delivered_at, finished_at"
-        row = self.conn.execute(f"SELECT {cols}, broadcast FROM messages WHERE id=?", (mid,)).fetchone()
+        row = self.conn.execute(f"SELECT {cols}, broadcast, room FROM messages WHERE id=?", (mid,)).fetchone()
         if row is not None:
             rows = [_receipt_row(row)] if only is None or row["recipient"] in only else []
             return {
                 "kind": "copy" if row["broadcast"] else "direct",
                 "broadcast": row["broadcast"],
+                "room": row["room"],
                 "sender": row["sender"],
                 "from_host": row["from_host"],
                 "created_at": row["created_at"],
@@ -286,20 +326,118 @@ class BrokerStore:
             f"SELECT {cols} FROM messages WHERE {where} ORDER BY recipient LIMIT ?", (*args, limit)
         ).fetchall()
         first = self.conn.execute(
-            f"SELECT {cols} FROM messages WHERE broadcast=? ORDER BY rowid LIMIT 1", (mid,)
+            f"SELECT {cols}, room FROM messages WHERE broadcast=? ORDER BY rowid LIMIT 1", (mid,)
         ).fetchone()
         if record is None and first is None:
             return None
+        room = (record["room"] if record else "") or (first["room"] if first else "")
         total = self.conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where}", args).fetchone()[0]
         return {
-            "kind": "broadcast",
+            "kind": "room" if room else "broadcast",
             "broadcast": mid,
+            "room": room,
             "sender": record["sender"] if record else first["sender"],
             "from_host": (record["from_host"] if record else "") or (first["from_host"] if first else ""),
             "created_at": record["created_at"] if record else first["created_at"],
             "recipients": [_receipt_row(r) for r in rows],
             "more": max(0, total - len(rows)),
         }
+
+    def join_room(
+        self, room: str, agent: str, key: str = "", max_rooms: int = 100
+    ) -> tuple[str, list[str], bool]:
+        """Join or create a room. Returns (error_code, sorted_members, locked)."""
+        row = self.conn.execute("SELECT key_salt, key_hash FROM rooms WHERE name=?", (room,)).fetchone()
+        now = _now()
+        if row is None:
+            count = self.conn.execute("SELECT COUNT(*) FROM room_members WHERE agent=?", (agent,)).fetchone()[0]
+            if count >= max_rooms:
+                return "too-many-rooms", [], False
+            salt_hex, hash_hex = _hash_room_key(key) if key else ("", "")
+            self.conn.execute(
+                "INSERT INTO rooms(name, key_salt, key_hash, created_at) VALUES (?, ?, ?, ?)",
+                (room, salt_hex, hash_hex, now),
+            )
+            self.conn.execute(
+                "INSERT INTO room_members(room, agent, joined_at) VALUES (?, ?, ?)",
+                (room, agent, now),
+            )
+            self.conn.commit()
+            return "", [agent], bool(hash_hex)
+        locked = bool(row["key_hash"])
+        if locked:
+            if not _verify_room_key(key, row["key_salt"], row["key_hash"]):
+                return "bad-room-key", [], False
+        elif key:
+            return "room-key-conflict", [], False
+        already = self.conn.execute(
+            "SELECT 1 FROM room_members WHERE room=? AND agent=?", (room, agent)
+        ).fetchone()
+        if already is None:
+            count = self.conn.execute("SELECT COUNT(*) FROM room_members WHERE agent=?", (agent,)).fetchone()[0]
+            if count >= max_rooms:
+                return "too-many-rooms", [], False
+            self.conn.execute(
+                "INSERT INTO room_members(room, agent, joined_at) VALUES (?, ?, ?)",
+                (room, agent, now),
+            )
+            self.conn.commit()
+        return "", self.room_members(room), locked
+
+    def _prune_empty_rooms(self) -> None:
+        self.conn.execute(
+            "DELETE FROM rooms WHERE NOT EXISTS (SELECT 1 FROM room_members WHERE room_members.room = rooms.name)"
+        )
+
+    def leave_room(self, room: str, agent: str) -> bool:
+        cur = self.conn.execute("DELETE FROM room_members WHERE room=? AND agent=?", (room, agent))
+        self._prune_empty_rooms()
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def remove_agent_rooms(self, agent: str) -> None:
+        self.conn.execute("DELETE FROM room_members WHERE agent=?", (agent,))
+        self._prune_empty_rooms()
+        self.conn.commit()
+
+    def remove_host_rooms(self, host: str) -> None:
+        self.conn.execute(
+            "DELETE FROM room_members WHERE agent IN (SELECT name FROM agents WHERE host=?)",
+            (host,),
+        )
+        self._prune_empty_rooms()
+        self.conn.commit()
+
+    def is_room_member(self, room: str, agent: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM room_members WHERE room=? AND agent=?", (room, agent)
+        ).fetchone()
+        return row is not None
+
+    def room_members(self, room: str) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT agent FROM room_members WHERE room=? ORDER BY agent", (room,)
+        ).fetchall()
+        return [str(r["agent"]) for r in rows]
+
+    def list_rooms(self, agent: str = "") -> list[dict]:
+        rows = self.conn.execute("SELECT name, key_hash FROM rooms ORDER BY name").fetchall()
+        out = []
+        for row in rows:
+            locked = bool(row["key_hash"])
+            members = self.room_members(row["name"])
+            joined = bool(agent) and agent in members
+            if locked and not joined:
+                continue
+            out.append(
+                {
+                    "name": row["name"],
+                    "locked": locked,
+                    "joined": joined,
+                    "members": members,
+                }
+            )
+        return out
 
     def get_message(self, mid: str) -> dict | None:
         row = self.conn.execute("SELECT rowid, * FROM messages WHERE id=?", (mid,)).fetchone()

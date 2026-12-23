@@ -364,7 +364,14 @@ def test_mcp_binds_the_plugin_socket_and_says_the_name(tmp_path: Path) -> None:
     assert name.startswith("rea-oc") and name.endswith(".testhost")
     assert f"bound as {name}".encode() in err
     tools = json.loads(out.splitlines()[0])["result"]["tools"]
-    assert [t["name"] for t in tools] == ["send", "broadcast"]
+    assert [t["name"] for t in tools] == [
+        "send",
+        "broadcast",
+        "join_room",
+        "leave_room",
+        "room_send",
+        "list_rooms",
+    ]
     assert all(t["description"].startswith(f"Your name on the bus is {name}.") for t in tools)
     assert binding["harness"] == "opencode" and binding["pid"] == os.getpid()
     key = autoname.folder_key(str(folder))

@@ -11,12 +11,14 @@ from agentmailbus.protocol import (
     BROADCAST,
     MAX_FRAME,
     MAX_RECIPIENTS,
+    MAX_ROOMS_PER_AGENT,
     ProtocolError,
     check_harness,
     check_id,
     check_name,
     check_priority,
     check_recipient,
+    check_room_key,
     check_text,
     copy_id,
     dumps,
@@ -146,6 +148,7 @@ class Broker:
 
     def _drop(self, relay_id: str) -> None:
         self.store.requeue_host(relay_id)
+        self.store.remove_host_rooms(relay_id)
         self.store.offline_host(relay_id)
         for name, owner in list(self.owner.items()):
             if owner == relay_id:
@@ -187,6 +190,7 @@ class Broker:
                     "message": mid,
                     "kind": receipt["kind"],
                     "broadcast": receipt["broadcast"],
+                    "room": receipt.get("room") or "",
                     "from": receipt["sender"],
                     "created_at": receipt["created_at"],
                     "recipients": recipients,
@@ -213,6 +217,14 @@ class Broker:
             await self._unregister(relay_id, msg)
         elif kind == "send":
             await self._send(ws, relay_id, msg)
+        elif kind == "join_room":
+            await self._join_room(ws, relay_id, msg)
+        elif kind == "leave_room":
+            await self._leave_room(ws, relay_id, msg)
+        elif kind == "room_send":
+            await self._room_send(ws, relay_id, msg)
+        elif kind == "list_rooms":
+            await self._list_rooms(ws, relay_id, msg)
         elif kind == "ack":
             mid = str(msg.get("id") or "")
             row = self.store.get_message(mid) if mid else None
@@ -269,6 +281,7 @@ class Broker:
         if self.owner.get(name) != relay_id:
             return
         del self.owner[name]
+        self.store.remove_agent_rooms(name)
         self.store.requeue_name(name)
         self.store.set_online(name, False)
 
@@ -348,27 +361,107 @@ class Broker:
             dumps({"type": "accepted", "id": mid, "to": recipient, "waiting": waiting})
         )
 
-    async def _broadcast(self, ws, mid: str, sender: str, text: str, priority: str) -> None:
-        """One ordinary message for every name online now, the sender excepted.
+    async def _join_room(self, ws, relay_id: str, msg: dict) -> None:
+        rid = msg.get("id")
+        try:
+            sender = check_name(msg.get("from"), "from")
+            room = check_name(msg.get("room"), "room")
+            key = check_room_key(msg.get("key"))
+        except ProtocolError as exc:
+            await ws.send(dumps({"type": "error", "id": rid, "error": exc.code}))
+            return
+        if self.owner.get(sender) != relay_id:
+            await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
+            return
+        err, members, locked = self.store.join_room(room, sender, key, MAX_ROOMS_PER_AGENT)
+        if err:
+            await ws.send(dumps({"type": "error", "id": rid, "error": err}))
+            return
+        await ws.send(
+            dumps({"type": "joined_room", "id": rid, "room": room, "locked": locked, "members": members})
+        )
 
-        The broadcast is recorded first, so its id and sender are reserved even when
-        it reaches nobody, and a retry sends the text first given. Each copy has its
-        own id, made from the name and a salt only the broker knows, and from then on
-        is a direct message: per-name order, acks, retries and give-up all apply
-        unchanged. A retry reaches the names online at the retry, none of them twice.
-        A name that is offline when it is sent gets nothing from that send.
+    async def _leave_room(self, ws, relay_id: str, msg: dict) -> None:
+        rid = msg.get("id")
+        try:
+            sender = check_name(msg.get("from"), "from")
+            room = check_name(msg.get("room"), "room")
+        except ProtocolError as exc:
+            await ws.send(dumps({"type": "error", "id": rid, "error": exc.code}))
+            return
+        if self.owner.get(sender) != relay_id:
+            await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
+            return
+        was_member = self.store.leave_room(room, sender)
+        await ws.send(dumps({"type": "left_room", "id": rid, "room": room, "was_member": was_member}))
+
+    async def _list_rooms(self, ws, relay_id: str, msg: dict) -> None:
+        rid = msg.get("id")
+        raw_from = msg.get("from")
+        sender = ""
+        if raw_from:
+            try:
+                sender = check_name(raw_from, "from")
+            except ProtocolError as exc:
+                await ws.send(dumps({"type": "error", "id": rid, "error": exc.code}))
+                return
+            if self.owner.get(sender) != relay_id:
+                await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
+                return
+        await ws.send(dumps({"type": "rooms", "id": rid, "rooms": self.store.list_rooms(sender)}))
+
+    async def _room_send(self, ws, relay_id: str, msg: dict) -> None:
+        raw_id = msg.get("id")
+        mid = raw_id if isinstance(raw_id, str) else ""
+        try:
+            mid = check_id(raw_id)
+            sender = check_name(msg.get("from"), "from")
+            room = check_name(msg.get("room"), "room")
+            text = check_text(msg.get("text"))
+            priority = check_priority(msg.get("priority"))
+        except ProtocolError as exc:
+            await ws.send(dumps({"type": "error", "id": mid, "error": exc.code}))
+            return
+        if self.owner.get(sender) != relay_id:
+            await ws.send(dumps({"type": "error", "id": mid, "error": "not-your-agent"}))
+            return
+        await self._fanout(ws, mid, sender, text, priority, room=room)
+
+    async def _broadcast(self, ws, mid: str, sender: str, text: str, priority: str) -> None:
+        await self._fanout(ws, mid, sender, text, priority, room="")
+
+    async def _fanout(
+        self, ws, mid: str, sender: str, text: str, priority: str, room: str = ""
+    ) -> None:
+        """One ordinary message for every online target (bus or room), the sender excepted.
+
+        The broadcast/room record is stored first, so its id and sender are reserved
+        even when it reaches nobody, and a retry sends the text first given. Each copy
+        has its own id, made from the name and a salt only the broker knows, and from
+        then on is a direct message: per-name order, acks, retries and give-up all
+        apply unchanged. A retry reaches the targets online at the retry, none twice.
         """
         if self.store.get_message(mid) is not None:
             # The id already names a direct message.
             await ws.send(dumps({"type": "error", "id": mid, "error": "id-conflict"}))
             return
         cast = self.store.get_broadcast(mid)
-        if cast is not None and cast["sender"] != sender:
+        if cast is not None and (cast["sender"] != sender or cast.get("room", "") != room):
             await ws.send(dumps({"type": "error", "id": mid, "error": "id-conflict"}))
             return
-        names = sorted(
-            name for name, owner in self.owner.items() if name != sender and owner in self.conns
-        )
+        if room:
+            if not self.store.is_room_member(room, sender):
+                await ws.send(dumps({"type": "error", "id": mid, "error": "not-in-room"}))
+                return
+            names = sorted(
+                name
+                for name in self.store.room_members(room)
+                if name != sender and self.owner.get(name, "") in self.conns
+            )
+        else:
+            names = sorted(
+                name for name, owner in self.owner.items() if name != sender and owner in self.conns
+            )
         # The cap bounds the new copies one send makes; names that already have a copy
         # do not count.
         have = {c["recipient"] for c in self.store.broadcast_copies(mid)}
@@ -379,7 +472,7 @@ class Broker:
             await ws.send(dumps({"type": "error", "id": mid, "error": "too-many-recipients"}))
             return
         if cast is None:
-            cast = self.store.insert_broadcast(mid, sender, text, priority)
+            cast = self.store.insert_broadcast(mid, sender, text, priority, room=room)
         for name in names:
             dest = self.conns.get(self.owner.get(name, ""))
             if dest is None:
@@ -394,7 +487,7 @@ class Broker:
                     log.warning("copy id %s of broadcast %s names a broadcast; skipping %s", cid, mid, name)
                     continue
                 self.store.insert_message(
-                    cid, sender, name, cast["text"], cast["priority"], broadcast=mid
+                    cid, sender, name, cast["text"], cast["priority"], broadcast=mid, room=room
                 )
                 existing = self.store.get_message(cid)
             elif existing["broadcast"] != mid:
@@ -415,6 +508,8 @@ class Broker:
             "recipients": recipients[:MAX_RECIPIENTS],
             "waiting": any(c["state"] == "queued" for c in copies),
         }
+        if room:
+            frame["room"] = room
         if len(recipients) > MAX_RECIPIENTS:
             frame["more"] = len(recipients) - MAX_RECIPIENTS
         await ws.send(dumps(frame))
@@ -431,6 +526,8 @@ def _deliver_frame(row: dict) -> dict:
         "priority": row["priority"],
         "ts": row["created_at"],
     }
-    if row.get("broadcast"):
+    if row.get("room"):
+        frame["room"] = row["room"]
+    elif row.get("broadcast"):
         frame["broadcast"] = row["broadcast"]
     return frame
