@@ -1,4 +1,4 @@
-"""Stdio MCP server. The tools are send and broadcast. Receiving is the relay's job.
+"""Stdio MCP server. The tools are send, broadcast, join_room, leave_room, room_send, and list_rooms. Receiving is the relay's job.
 
 MCP stdio framing is one JSON-RPC object per line, no headers. A line may also hold a
 JSON array (a batch); the reply is then an array.
@@ -151,6 +151,12 @@ LIST_ROOMS_TOOL = {
 
 ROOM_OP_TOOLS = {"join_room", "leave_room", "list_rooms"}
 ALL_TOOLS = (SEND_TOOL, BROADCAST_TOOL, JOIN_ROOM_TOOL, LEAVE_ROOM_TOOL, ROOM_SEND_TOOL, LIST_ROOMS_TOOL)
+TOOL_ARGS = {
+    "join_room": {"room", "key"},
+    "leave_room": {"room"},
+    "room_send": {"room", "text", "priority", "id"},
+    "list_rooms": set(),
+}
 
 
 class _Eof:
@@ -200,7 +206,14 @@ def _named_tool(tool: dict, sender: str) -> dict:
     return {**tool, "description": f"Your name on the bus is {sender}. " + tool["description"]}
 
 
+def _unexpected_args(args: dict, tool: str) -> list[str]:
+    return sorted(set(args) - TOOL_ARGS[tool])
+
+
 def _call_room_op(mid, tool: str, args: dict, sender: str, rpc) -> dict:
+    extra = _unexpected_args(args, tool)
+    if extra:
+        return _tool_error(mid, f"bad-arguments: unexpected argument(s): {', '.join(extra)}")
     try:
         if tool == "join_room":
             room = check_name(args.get("room"), "room")
@@ -210,8 +223,6 @@ def _call_room_op(mid, tool: str, args: dict, sender: str, rpc) -> dict:
             room = check_name(args.get("room"), "room")
             payload = {"op": "leave_room", "from": sender, "room": room}
         else:
-            if args:
-                return _tool_error(mid, "bad-arguments")
             payload = {"op": "list_rooms", "from": sender}
     except ProtocolError as exc:
         hint = COMMON_HINTS.get(exc.code) or MCP_HINTS.get(exc.code)
@@ -278,6 +289,12 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
                 mid,
                 f"bad-arguments (message id {msg_id}; this attempt sent nothing): broadcast takes no `to`, "
                 "use send to reach one agent",
+            )
+        extra = _unexpected_args(args, tool) if tool == "room_send" else []
+        if extra:
+            return _tool_error(
+                mid,
+                f"bad-arguments (message id {msg_id}; this attempt sent nothing): unexpected argument(s): {', '.join(extra)}",
             )
         if tool == "send" and args.get("to") == BROADCAST:
             return _tool_error(
@@ -350,7 +367,7 @@ def _call(mid, params: dict, sender: str | None, rpc) -> dict:
 TERMINAL = {
     "delivery-failed", "id-conflict", "unknown-agent",
     "bad-name", "bad-text", "empty-text", "too-large", "bad-priority",
-    "bad-room-key", "room-key-conflict", "too-many-rooms",
+    "bad-room-key", "room-key-conflict", "too-many-rooms", "bad-type",
 }
 
 
@@ -369,6 +386,7 @@ COMMON_HINTS = {
     "bad-room-key": "the room key is missing, invalid, or does not match the room's key",
     "room-key-conflict": "that room already exists as an open room without a key; join without a key or pick a new room name",
     "too-many-rooms": "this agent is in the maximum number of rooms; leave another room first",
+    "bad-type": "the broker is older than this relay and does not support this operation; update the broker",
 }
 
 # What to do about a refusal, for the codes where the code alone does not say.

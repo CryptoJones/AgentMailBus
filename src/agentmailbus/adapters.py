@@ -86,7 +86,11 @@ def _attr(value: object) -> str:
 
 
 def _name_attr(value: object) -> str:
-    """A bus name (agent or room) sanitized for an XML attribute."""
+    """A bus name (agent or room) sanitized for an XML attribute.
+
+    Defense in depth alongside `protocol.check_name`, which restricts names to the
+    same character class `[A-Za-z0-9._-]`.
+    """
     return re.sub(r'[^A-Za-z0-9._-]', "", str(value))
 
 

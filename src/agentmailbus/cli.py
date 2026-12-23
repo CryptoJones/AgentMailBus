@@ -16,7 +16,7 @@ from pathlib import Path
 from agentmailbus import __version__, autoname
 from agentmailbus.broker import Broker
 from agentmailbus.localcall import local_rpc
-from agentmailbus.mcp import named_error, serve_stdio
+from agentmailbus.mcp import COMMON_HINTS, REFUSALS, named_error, serve_stdio
 from agentmailbus.net import DEFAULT_ALLOW, load_secret, parse_allow
 from agentmailbus.omi import OmiMirror
 from agentmailbus.paths import data_dir
@@ -99,7 +99,9 @@ def main(argv: list[str] | None = None) -> None:
     rsend.add_argument("--relay-socket", type=Path)
     rsend.set_defaults(func=_send, op="room_send")
 
-    rooms = sub.add_parser("rooms", help="list visible rooms on the broker")
+    rooms = sub.add_parser(
+        "rooms", help="list open rooms (pass --from to also see locked rooms you have joined)"
+    )
     rooms.add_argument("--from", dest="sender", default="")
     rooms.add_argument("--json", action="store_true")
     rooms.add_argument("--relay-socket", type=Path)
@@ -425,23 +427,28 @@ def _send(args) -> None:
 
 
 def _room_rpc(sock: Path, payload: dict, sender: str = "") -> dict:
-    from agentmailbus.mcp import COMMON_HINTS, REFUSALS
-
     for field, val in payload.items():
         if isinstance(val, str):
             try:
                 val.encode("utf-8")
             except UnicodeEncodeError:
-                raise SystemExit(f"bad-{field}: --{field} holds bytes that are not valid text") from None
+                code = "bad-room-key" if field == "key" else "bad-name"
+                raise SystemExit(f"{code}: --{field} holds bytes that are not valid text") from None
     try:
         result = local_rpc(sock, payload)
     except (OSError, ProtocolError) as exc:
         why = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
-        raise SystemExit(f"relay-down: {why}: could not ask the relay at {sock}") from None
+        if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            detail = f"this attempt sent nothing: no relay is listening at {sock}"
+        elif isinstance(exc, PermissionError):
+            detail = f"this attempt sent nothing: this user may not open {sock}"
+        else:
+            detail = "outcome unknown: this host's relay did not answer cleanly"
+        raise SystemExit(f"relay-down: {why}: {detail}") from None
     if not result.get("ok"):
         code = str(result.get("error") or "room-failed")
         reason = str(result.get("reason") or "")
-        hints = _cli_hints(sender) if sender else {}
+        hints = _cli_hints(sender, has_id=False) if sender else {}
         hint = hints.get(code) or COMMON_HINTS.get(code)
         if code == "not-registered" and reason:
             hint = REFUSALS.get(reason, reason)
@@ -487,21 +494,32 @@ def _rooms(args) -> None:
         print(f"{r['name']}\t{flags}\t{members}")
 
 
-def _cli_hints(sender: str) -> dict[str, str]:
+def _cli_hints(sender: str, *, has_id: bool = True) -> dict[str, str]:
     """What to do about a refused send, said for someone at a shell."""
+    retry_id = "; then retry with --id" if has_id else ""
+    retry_copy = "; a retry with that id is the same message, not a copy" if has_id else ""
     return {
         "sender-offline": (
             f"'{sender}' is not a live name on this host (never bound, or its process or socket is gone, "
             f"or its wake path is unusable); bind it with `agentmailbus bind --harness HARNESS {sender} ...` "
-            "(grok and orca also need --wake, dsh --socket, opencode --pid; see `agentmailbus bind --help`), "
-            "then retry with --id; a retry with that id is the same message, not a copy"
+            "(grok and orca also need --wake, dsh --socket, opencode --pid; see `agentmailbus bind --help`)"
+            f"{retry_id}{retry_copy}"
         ),
-        "not-registered": "the broker has not accepted this name; retry with --id in a moment",
+        "not-registered": (
+            "the broker has not accepted this name; retry with --id in a moment"
+            if has_id
+            else "the broker has not accepted this name; retry in a moment"
+        ),
         "not-in-room": (
             f"'{sender}' is not a member of that room; join it with "
-            f"`agentmailbus join --from {sender} --room <room>`, then retry with --id"
+            f"`agentmailbus join --from {sender} --room <room>`"
+            + (", then retry with --id" if has_id else "")
         ),
-        "broker-down": "this host's relay has no broker connection; retry with --id once `agentmailbus who` succeeds",
+        "broker-down": (
+            "this host's relay has no broker connection; retry with --id once `agentmailbus who` succeeds"
+            if has_id
+            else "this host's relay has no broker connection; try again once `agentmailbus who` succeeds"
+        ),
         "unknown-agent": "no agent by that name has ever registered; `agentmailbus who` lists the names the broker knows",
     }
 

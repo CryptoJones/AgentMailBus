@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -24,7 +25,7 @@ from agentmailbus.protocol import (
     dumps,
     loads,
 )
-from agentmailbus.store import RETENTION_DAYS, BrokerStore
+from agentmailbus.store import RETENTION_DAYS, BrokerStore, hash_room_key, verify_room_key
 from agentmailbus.wsutil import ws_serve
 
 log = logging.getLogger("agentmailbus.broker")
@@ -53,6 +54,7 @@ class Broker:
         self.owner: dict[str, str] = {}
         self.server = None
         self.pending: dict[str, int] = {}
+        self.room_locks: dict[str, list] = {}
         self.pruner: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -164,11 +166,19 @@ class Broker:
             await ws.send(dumps({"type": "error", "id": msg.get("id"), "error": exc.code}))
             return
         receipt = self.store.receipt(mid)
-        if receipt is not None and relay_id not in {receipt["from_host"], self.owner.get(receipt["sender"])}:
-            mine = {name for name, owner in self.owner.items() if owner == relay_id}
-            receipt = self.store.receipt(mid, only=mine)
-            if receipt is not None and not receipt["recipients"]:
-                receipt = None
+        if receipt is not None:
+            room = receipt.get("room") or ""
+            if room:
+                full_access = self.owner.get(receipt["sender"]) == relay_id and self.store.is_room_member(
+                    room, receipt["sender"], epoch=receipt.get("room_epoch") or ""
+                )
+            else:
+                full_access = relay_id in {receipt["from_host"], self.owner.get(receipt["sender"])}
+            if not full_access:
+                mine = {name for name, owner in self.owner.items() if owner == relay_id}
+                receipt = self.store.receipt(mid, only=mine)
+                if receipt is not None and not receipt["recipients"]:
+                    receipt = None
         if receipt is None:
             await ws.send(dumps({"type": "error", "id": msg.get("id"), "error": "unknown-message"}))
             return
@@ -269,6 +279,7 @@ class Broker:
             await ws.send(dumps({"type": "error", "name": name, "error": "name-taken"}))
             return
         self.owner[name] = relay_id
+        self.store.remove_agent_rooms(name)
         self.store.upsert_agent(name, relay_id, harness, True)
         await ws.send(dumps({"type": "registered", "name": name}))
         await self._flush(ws, name)
@@ -293,13 +304,26 @@ class Broker:
         went out.
         """
         head = self.store.head(name)
-        if head is not None and self.store.stale(head):
-            # The relay never answered for this one. Count it as a failed attempt so
-            # the name cannot stay blocked behind a lost ack; the relay's seen set
-            # absorbs a late duplicate.
-            log.warning("no ack for %s to %s; handing it back", head["id"], name)
-            self.store.nack(head["id"])
-            head = self.store.head(name)
+        while head is not None:
+            if self.store.stale(head):
+                # The relay never answered for this one. Count it as a failed attempt so
+                # the name cannot stay blocked behind a lost ack; the relay's seen set
+                # absorbs a late duplicate.
+                log.warning("no ack for %s to %s; handing it back", head["id"], name)
+                self.store.nack(head["id"])
+                head = self.store.head(name)
+                continue
+            room = head.get("room") or ""
+            if (
+                head["state"] == "queued"
+                and room
+                and not self.store.is_room_member(room, name, epoch=head.get("room_epoch") or "")
+            ):
+                # Membership ended after this copy was queued; cancel it and advance.
+                self.store.cancel_message(head["id"])
+                head = self.store.head(name)
+                continue
+            break
         if head is None or not self.store.due(head):
             return False
         stamp = self.store.claim(head["id"])
@@ -361,6 +385,21 @@ class Broker:
             dumps({"type": "accepted", "id": mid, "to": recipient, "waiting": waiting})
         )
 
+    @contextlib.asynccontextmanager
+    async def _room_lock(self, room: str):
+        entry = self.room_locks.get(room)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self.room_locks[room] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0 and self.room_locks.get(room) is entry:
+                del self.room_locks[room]
+
     async def _join_room(self, ws, relay_id: str, msg: dict) -> None:
         rid = msg.get("id")
         try:
@@ -370,13 +409,37 @@ class Broker:
         except ProtocolError as exc:
             await ws.send(dumps({"type": "error", "id": rid, "error": exc.code}))
             return
-        if self.owner.get(sender) != relay_id:
-            await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
-            return
-        err, members, locked = self.store.join_room(room, sender, key, MAX_ROOMS_PER_AGENT)
-        if err:
-            await ws.send(dumps({"type": "error", "id": rid, "error": err}))
-            return
+        async with self._room_lock(room):
+            if self.owner.get(sender) != relay_id:
+                await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
+                return
+            info = self.store.room_auth_info(room)
+            if info is None:
+                if self.store.agent_room_count(sender) >= MAX_ROOMS_PER_AGENT:
+                    await ws.send(dumps({"type": "error", "id": rid, "error": "too-many-rooms"}))
+                    return
+                salt_hex, hash_hex = await asyncio.to_thread(hash_room_key, key) if key else ("", "")
+            else:
+                locked = bool(info["key_hash"])
+                if locked:
+                    if not key or not await asyncio.to_thread(
+                        verify_room_key, key, info["key_salt"], info["key_hash"]
+                    ):
+                        await ws.send(dumps({"type": "error", "id": rid, "error": "bad-room-key"}))
+                        return
+                elif key:
+                    await ws.send(dumps({"type": "error", "id": rid, "error": "room-key-conflict"}))
+                    return
+                salt_hex, hash_hex = info["key_salt"], info["key_hash"]
+            if self.owner.get(sender) != relay_id:
+                await ws.send(dumps({"type": "error", "id": rid, "error": "not-your-agent"}))
+                return
+            err, members, locked = self.store.join_room_prepared(
+                room, sender, salt_hex, hash_hex, MAX_ROOMS_PER_AGENT
+            )
+            if err:
+                await ws.send(dumps({"type": "error", "id": rid, "error": err}))
+                return
         await ws.send(
             dumps({"type": "joined_room", "id": rid, "room": room, "locked": locked, "members": members})
         )
@@ -397,11 +460,10 @@ class Broker:
 
     async def _list_rooms(self, ws, relay_id: str, msg: dict) -> None:
         rid = msg.get("id")
-        raw_from = msg.get("from")
         sender = ""
-        if raw_from:
+        if "from" in msg and msg["from"] is not None:
             try:
-                sender = check_name(raw_from, "from")
+                sender = check_name(msg["from"], "from")
             except ProtocolError as exc:
                 await ws.send(dumps({"type": "error", "id": rid, "error": exc.code}))
                 return
@@ -441,18 +503,25 @@ class Broker:
         then on is a direct message: per-name order, acks, retries and give-up all
         apply unchanged. A retry reaches the targets online at the retry, none twice.
         """
+        epoch = ""
+        if room:
+            if not self.store.is_room_member(room, sender):
+                await ws.send(dumps({"type": "error", "id": mid, "error": "not-in-room"}))
+                return
+            epoch = self.store.room_epoch(room)
         if self.store.get_message(mid) is not None:
             # The id already names a direct message.
             await ws.send(dumps({"type": "error", "id": mid, "error": "id-conflict"}))
             return
         cast = self.store.get_broadcast(mid)
-        if cast is not None and (cast["sender"] != sender or cast.get("room", "") != room):
+        if cast is not None and (
+            cast["sender"] != sender
+            or cast.get("room", "") != room
+            or cast.get("room_epoch", "") != epoch
+        ):
             await ws.send(dumps({"type": "error", "id": mid, "error": "id-conflict"}))
             return
         if room:
-            if not self.store.is_room_member(room, sender):
-                await ws.send(dumps({"type": "error", "id": mid, "error": "not-in-room"}))
-                return
             names = sorted(
                 name
                 for name in self.store.room_members(room)
@@ -472,11 +541,14 @@ class Broker:
             await ws.send(dumps({"type": "error", "id": mid, "error": "too-many-recipients"}))
             return
         if cast is None:
-            cast = self.store.insert_broadcast(mid, sender, text, priority, room=room)
+            cast = self.store.insert_broadcast(
+                mid, sender, text, priority, room=room, room_epoch=epoch
+            )
+        # Insert all new copies before awaiting any flush, so a relay disconnect or
+        # re-registration during an await cannot inject a non-member into this fanout.
+        to_flush: list[str] = []
         for name in names:
-            dest = self.conns.get(self.owner.get(name, ""))
-            if dest is None:
-                # Went offline while an earlier copy was being pushed.
+            if self.conns.get(self.owner.get(name, "")) is None:
                 continue
             cid = copy_id(cast["salt"], name)
             existing = self.store.get_message(cid)
@@ -487,17 +559,31 @@ class Broker:
                     log.warning("copy id %s of broadcast %s names a broadcast; skipping %s", cid, mid, name)
                     continue
                 self.store.insert_message(
-                    cid, sender, name, cast["text"], cast["priority"], broadcast=mid, room=room
+                    cid,
+                    sender,
+                    name,
+                    cast["text"],
+                    cast["priority"],
+                    broadcast=mid,
+                    room=room,
+                    room_epoch=epoch,
                 )
                 existing = self.store.get_message(cid)
             elif existing["broadcast"] != mid:
                 log.warning("copy id %s of broadcast %s is taken; skipping %s", cid, mid, name)
                 continue
             if existing is not None and existing["state"] == "queued":
-                try:
-                    await self._flush(dest, name)
-                except Exception:
-                    log.warning("push to %s failed", name)
+                to_flush.append(name)
+        for name in to_flush:
+            dest = self.conns.get(self.owner.get(name, ""))
+            if dest is None:
+                continue
+            if room and not self.store.is_room_member(room, name, epoch=epoch):
+                continue
+            try:
+                await self._flush(dest, name)
+            except Exception:
+                log.warning("push to %s failed", name)
         # Every copy not given up on, from this call or an earlier one with this id.
         copies = [c for c in self.store.broadcast_copies(mid) if c["state"] != "failed"]
         recipients = [c["recipient"] for c in copies]

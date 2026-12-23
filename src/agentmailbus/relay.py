@@ -236,10 +236,7 @@ class Relay:
                 if name in live and not same_binding(binding, live[name])
             ]
             for name in changed:
-                if live[name]["harness"] != self.registered[name]["harness"]:
-                    gone.append(name)
-                else:
-                    self.registered[name] = live[name]
+                gone.append(name)
             for name in gone:
                 async with self.send_lock:
                     await self.ws.send(dumps({"type": "unregister", "name": name}))
@@ -579,9 +576,9 @@ class Relay:
             out["more"] = msg["more"]
         return out
 
-    async def local_list_rooms(self, sender: str = "") -> dict:
+    async def local_list_rooms(self, sender: object = "") -> dict:
         payload: dict = {"type": "list_rooms", "id": str(uuid.uuid4())}
-        if sender:
+        if sender is not None and sender != "":
             sender = check_name(sender, "from")
             await self._ensure_registered(sender)
             payload["from"] = sender
@@ -671,28 +668,28 @@ class Relay:
                 out["op"] = "send"
             elif op == "join_room":
                 out = await self.local_join_room(
-                    str(msg.get("from") or ""),
-                    str(msg.get("room") or ""),
+                    _raw_field(msg, "from"),
+                    _raw_field(msg, "room"),
                     msg["key"] if "key" in msg else "",
                 )
                 out["op"] = "join_room"
             elif op == "leave_room":
                 out = await self.local_leave_room(
-                    str(msg.get("from") or ""),
-                    str(msg.get("room") or ""),
+                    _raw_field(msg, "from"),
+                    _raw_field(msg, "room"),
                 )
                 out["op"] = "leave_room"
             elif op == "room_send":
                 out = await self.local_room_send(
-                    str(msg.get("from") or ""),
-                    str(msg.get("room") or ""),
+                    _raw_field(msg, "from"),
+                    _raw_field(msg, "room"),
                     msg.get("text"),
                     msg.get("priority"),
                     msg.get("id") or None,
                 )
                 out["op"] = "room_send"
             elif op == "list_rooms":
-                out = await self.local_list_rooms(str(msg.get("from") or ""))
+                out = await self.local_list_rooms(_raw_field(msg, "from"))
                 out["op"] = "list_rooms"
             elif op == "who":
                 out = await self.local_who()
@@ -729,6 +726,13 @@ class Relay:
             if not fut.done():
                 fut.set_result({"type": "error", "error": code})
         self.waiters.clear()
+
+
+def _raw_field(msg: dict, key: str):
+    """Return `""` only when missing or None; preserve non-strings for check_name."""
+    if key not in msg or msg[key] is None:
+        return ""
+    return msg[key]
 
 
 def _socket_open(path: Path) -> bool:

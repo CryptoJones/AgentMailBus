@@ -155,7 +155,9 @@ async def _locked_rooms(tmp_path: Path) -> None:
         created = await a[0].local_join_room("alpha", "vault-room", key=secret)
         assert created == {"ok": True, "room": "vault-room", "locked": True, "members": ["alpha"]}
         row = store.conn.execute("SELECT key_salt, key_hash FROM rooms WHERE name='vault-room'").fetchone()
-        assert row is not None and row["key_hash"] and secret not in row["key_hash"]
+        assert row is not None and len(row["key_salt"]) == 32 and len(row["key_hash"]) == 64
+        int(row["key_hash"], 16)
+        assert secret not in row["key_hash"]
 
         missing = await b[0].local_join_room("beta", "vault-room")
         assert missing == {"ok": False, "error": "bad-room-key"}
@@ -478,3 +480,321 @@ def test_old_database_gains_room_tables_and_columns(tmp_path: Path) -> None:
     store = BrokerStore(path)
     err, members, locked = store.join_room("migrated", "alpha")
     assert err == "" and members == ["alpha"] and locked is False
+
+
+def test_queued_room_copies_cancelled_on_leave_and_rejoin(tmp_path: Path) -> None:
+    asyncio.run(_queued_cancelled(tmp_path))
+
+
+async def _queued_cancelled(tmp_path: Path) -> None:
+    db_path = tmp_path / "broker.db"
+    store = BrokerStore(db_path)
+    broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+    await broker.start()
+    rec_a = Recording()
+
+    class NackingRecording:
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+            self.nack_next = False
+
+        def deliver(self, binding, message) -> bool:
+            if self.nack_next:
+                self.nack_next = False
+                return False
+            self.messages.append(message)
+            return True
+
+    rec_b = NackingRecording()
+    try:
+        a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+        b = await _relay(tmp_path, "host-b", "beta", broker.port, rec_b)
+
+        await a[0].local_join_room("alpha", "vault", key="k")
+        await b[0].local_join_room("beta", "vault", key="k")
+
+        # Nack a room message so it backs off in `queued`, then beta leaves before retry.
+        rec_b.nack_next = True
+        m_nack = await a[0].local_room_send("alpha", "vault", "secret-nacked")
+        assert m_nack["ok"] is True
+        await _until(lambda: store.get_message(copy_id(store.get_broadcast(m_nack["id"])["salt"], "beta"))["attempts"] == 1)
+
+        # Leave and immediately rejoin; pre-leave queued room message must still never arrive.
+        await b[0].local_leave_room("beta", "vault")
+        await b[0].local_join_room("beta", "vault", key="k")
+        # Direct message behind it MUST still flush normally.
+        dm = await a[0].local_send("alpha", "beta", "direct-ok")
+        assert dm["ok"] is True
+        await _until(lambda: any(m["text"] == "direct-ok" for m in rec_b.messages))
+        await asyncio.sleep(0.2)
+        assert [m["text"] for m in rec_b.messages] == ["direct-ok"]
+
+        # Simulate queued room copy left on leave without cancelling (e.g. nack race): _flush blocks it.
+        m2 = await a[0].local_room_send("alpha", "vault", "secret-before-leave")
+        cid2 = copy_id(store.get_broadcast(m2["id"])["salt"], "beta")
+        await _until(lambda: any(m["text"] == "secret-before-leave" for m in rec_b.messages))
+        await b[0].local_leave_room("beta", "vault")
+        # Insert a synthetic queued room copy for a departed epoch and verify _flush skips/cancels it.
+        bad_id = str(uuid.uuid4())
+        store.insert_message(bad_id, "alpha", "beta", "stale-secret", "next", room="vault", room_epoch="dead-epoch")
+        dm2 = await a[0].local_send("alpha", "beta", "after-stale")
+        assert dm2["ok"] is True
+        await _until(lambda: any(m["text"] == "after-stale" for m in rec_b.messages))
+        assert store.get_message(bad_id)["state"] == "failed"
+        assert all(m["text"] != "stale-secret" for m in rec_b.messages)
+
+        await _stop(*a)
+        await _stop(*b)
+    finally:
+        await broker.stop()
+    assert cid2
+
+
+def test_cross_incarnation_replay_status_privacy_and_id_probe(tmp_path: Path) -> None:
+    asyncio.run(_cross_incarnation_and_privacy(tmp_path))
+
+
+async def _cross_incarnation_and_privacy(tmp_path: Path) -> None:
+    store = BrokerStore(tmp_path / "broker.db")
+    broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+    await broker.start()
+    rec_a, rec_b, rec_c = Recording(), Recording(), Recording()
+    try:
+        a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+        b = await _relay(tmp_path, "host-b", "beta", broker.port, rec_b)
+        c = await _relay(tmp_path, "host-c", "gamma", broker.port, rec_c)
+
+        # Direct send UUID must not be enumerable by non-member via room_send (not-in-room precedes id-conflict).
+        dm = await a[0].local_send("alpha", "beta", "dm")
+        await a[0].local_join_room("alpha", "vault", key="s1")
+        await b[0].local_join_room("beta", "vault", key="s1")
+        probe = await c[0].local_room_send("gamma", "vault", "probe", mid=dm["id"])
+        assert probe == {"ok": False, "id": dm["id"], "error": "not-in-room"}
+
+        # Send secret in vault epoch 1.
+        msg = await a[0].local_room_send("alpha", "vault", "epoch1-secret")
+        assert msg["ok"] is True
+        await _until(lambda: any(m["text"] == "epoch1-secret" for m in rec_b.messages))
+
+        # Status visible on sender host while alpha is in vault epoch 1.
+        st_live = await a[0].local_status(msg["id"])
+        assert st_live["ok"] is True and [r["name"] for r in st_live["recipients"]] == ["beta"]
+
+        # Once alpha leaves, stale host-a can no longer enumerate beta, while host-b still sees its own copy.
+        await a[0].local_leave_room("alpha", "vault")
+        st_stale = await a[0].local_status(msg["id"])
+        assert st_stale == {"ok": False, "id": msg["id"], "error": "unknown-message"}
+        st_beta = await b[0].local_status(msg["id"])
+        assert st_beta["ok"] is True and [r["name"] for r in st_beta["recipients"]] == ["beta"]
+
+        # Empty and delete vault, recreate open with gamma, alpha joins and retries msg["id"] -> id-conflict!
+        await b[0].local_leave_room("beta", "vault")
+        assert store.room_members("vault") == []
+        await c[0].local_join_room("gamma", "vault")
+        await a[0].local_join_room("alpha", "vault")
+        replay = await a[0].local_room_send("alpha", "vault", "epoch1-secret", mid=msg["id"])
+        assert replay == {"ok": False, "id": msg["id"], "error": "id-conflict"}
+        await asyncio.sleep(0.2)
+        assert rec_c.messages == []
+
+        await _stop(*a)
+        await _stop(*b)
+        await _stop(*c)
+    finally:
+        await broker.stop()
+
+
+def test_mid_fanout_reregister_and_sync_binding_change(tmp_path: Path) -> None:
+    asyncio.run(_mid_fanout_and_sync(tmp_path))
+
+
+async def _mid_fanout_and_sync(tmp_path: Path) -> None:
+    store = BrokerStore(tmp_path / "broker.db")
+    broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+    await broker.start()
+    rec_a, rec_b, rec_c = Recording(), Recording(), Recording()
+    try:
+        a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+        b = await _relay(tmp_path, "host-b", "beta", broker.port, rec_b)
+        c = await _relay(tmp_path, "host-c", "charlie", broker.port, rec_c)
+
+        await a[0].local_join_room("alpha", "vault", key="s")
+        await b[0].local_join_room("beta", "vault", key="s")
+        await c[0].local_join_room("charlie", "vault", key="s")
+
+        orig_flush = broker._flush
+        swapped = False
+
+        async def hijack_flush(ws, name: str) -> bool:
+            nonlocal swapped
+            if not swapped and name == "beta":
+                swapped = True
+                # Charlie drops and re-registers without rejoining while beta flushes.
+                broker._drop("host-c")
+                await broker._register(
+                    broker.conns["host-a"],
+                    "host-a",
+                    {"type": "register", "name": "charlie", "harness": "grok"},
+                )
+            return await orig_flush(ws, name)
+
+        broker._flush = hijack_flush
+        sent = await a[0].local_room_send("alpha", "vault", "no-leak-mid-fanout")
+        assert sent["ok"] is True
+        await _until(lambda: any(m["text"] == "no-leak-mid-fanout" for m in rec_b.messages))
+        await asyncio.sleep(0.2)
+        assert all(m["text"] != "no-leak-mid-fanout" for m in rec_a.messages)
+        assert store.is_room_member("vault", "charlie") is False
+
+        # Same-harness binding change on relay triggers unregister and clears alpha's room membership.
+        assert store.is_room_member("vault", "alpha") is True
+        save_binding(
+            tmp_path / "host-a" / "sessions",
+            {
+                "name": "alpha",
+                "harness": "grok",
+                "pid": os.getpid(),
+                "wake": str(tmp_path / "host-a" / "alpha-new.wake"),
+                "socket": "",
+            },
+        )
+        await a[0].sync()
+        assert store.is_room_member("vault", "alpha") is False
+
+        await _stop(*a)
+        await _stop(*b)
+        await _stop(*c)
+    finally:
+        await broker.stop()
+
+
+def test_concurrent_locked_join_and_non_string_socket_inputs(tmp_path: Path) -> None:
+    asyncio.run(_concurrent_and_inputs(tmp_path))
+
+
+async def _concurrent_and_inputs(tmp_path: Path) -> None:
+    store = BrokerStore(tmp_path / "broker.db")
+    broker = Broker(store, "test-token", parse_allow(["127.0.0.0/8"]), "127.0.0.1", 0)
+    await broker.start()
+    rec_a, rec_b = Recording(), Recording()
+    try:
+        a = await _relay(tmp_path, "host-a", "alpha", broker.port, rec_a)
+        b = await _relay(tmp_path, "host-b", "beta", broker.port, rec_b)
+
+        # Concurrent join_room against the same new locked room serializes cleanly off-loop.
+        r1, r2 = await asyncio.gather(
+            a[0].local_join_room("alpha", "race-room", key="same-key"),
+            b[0].local_join_room("beta", "race-room", key="same-key"),
+        )
+        assert r1["ok"] is True and r2["ok"] is True
+        assert store.room_members("race-room") == ["alpha", "beta"]
+
+        # Falsy non-string inputs on local Unix socket must be rejected with bad-name, not coerced.
+        from agentmailbus.localcall import local_rpc
+
+        sock_a = tmp_path / "host-a" / "relay.sock"
+        bad_join = await asyncio.to_thread(
+            local_rpc, sock_a, {"op": "join_room", "from": "alpha", "room": 0}
+        )
+        assert bad_join == {"ok": False, "error": "bad-name"}
+        bad_list = await asyncio.to_thread(
+            local_rpc, sock_a, {"op": "list_rooms", "from": False}
+        )
+        assert bad_list == {"ok": False, "error": "bad-name"}
+
+        await _stop(*a)
+        await _stop(*b)
+    finally:
+        await broker.stop()
+
+
+def test_mcp_strict_args_bad_type_and_alone_room(capsys) -> None:
+    def rpc(payload):
+        if payload["op"] == "room_send":
+            return {"ok": True, "id": payload["id"], "room": payload["room"], "waiting": False, "recipients": []}
+        return {"ok": False, "error": "bad-type"}
+
+    # Unknown args rejected across room and send tools (e.g. password instead of key).
+    bad_pw = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "join_room", "arguments": {"room": "vault", "password": "secret"}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert bad_pw["result"]["isError"] is True
+    assert "bad-arguments" in bad_pw["result"]["content"][0]["text"]
+
+    bad_extra_send = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "room_send", "arguments": {"room": "vault", "text": "hi", "to": "beta"}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert bad_extra_send["result"]["isError"] is True
+    assert "bad-arguments" in bad_extra_send["result"]["content"][0]["text"]
+
+    bad_list = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "list_rooms", "arguments": {"from": "alpha"}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert bad_list["result"]["isError"] is True
+    assert "bad-arguments" in bad_list["result"]["content"][0]["text"]
+
+    # Alone in room returns sent to 0: reached nobody.
+    alone = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "room_send", "arguments": {"room": "vault", "text": "echo?"}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert "room vault sent to 0: reached nobody" in alone["result"]["content"][0]["text"]
+
+    # bad-type from an older broker is terminal (no misleading retry advice).
+    old_broker = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "room_send", "arguments": {"room": "vault", "text": "hi"}},
+        },
+        "alpha",
+        lambda p: {"ok": False, "error": "bad-type"},
+    )
+    assert "bad-type" in old_broker["result"]["content"][0]["text"]
+    assert "not retryable as is" in old_broker["result"]["content"][0]["text"]
+
+    # CLI _room_rpc uses bad-room-key for surrogate --key and omits --id on join.
+    from agentmailbus.cli import _room_rpc
+
+    try:
+        _room_rpc(Path("/tmp/nonexistent.sock"), {"op": "join_room", "from": "alpha", "room": "r", "key": "\udcff"})
+    except SystemExit as exc:
+        assert str(exc).startswith("bad-room-key:")
+    else:
+        raise AssertionError("expected bad-room-key")
+
+    try:
+        _room_rpc(Path("/tmp/nonexistent.sock"), {"op": "join_room", "from": "alpha", "room": "r"}, sender="alpha")
+    except SystemExit as exc:
+        assert "this attempt sent nothing" in str(exc)
+        assert "--id" not in str(exc)
+    else:
+        raise AssertionError("expected relay-down")
