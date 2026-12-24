@@ -1,0 +1,15 @@
+[tool.bumpversion]
+# A standalone config cannot see project.version. This copy is rewritten
+# in the same bump as pyproject.toml. Do not bump it by hand.
+current_version = "1.0.0"
+commit = true
+tag = true
+# The tool's key is tag_name. v{new_version} renders the v{version} tag.
+tag_name = "v{new_version}"
+parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)"
+serialize = ["{major}.{minor}.{patch}"]
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = "version = \"{current_version}\""
+replace = "version = \"{new_version}\""
