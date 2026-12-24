@@ -4,6 +4,8 @@ Version 1. UTF-8 JSON objects. WebSocket frames are one object each. The local r
 
 Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Message ids are UUIDs in canonical lowercase form. Text is at most 32,000 characters. Frames are at most 256 KiB.
 
+Private rooms are an additive Version-1 extension: `hello.v` stays `1`, and v1 `send`, `broadcast`, `who`, and `status` keep their wire behavior. Frames that do not use rooms remain v1 frames, and the added fields do not change their handling; a broker that predates the room operations answers those operations with `bad-type`. Upgrade the broker, then relays, then clients (see `deploy/ROOMS.md`).
+
 ## Trust
 
 One shared token. Every relay that holds it has the same authority: it names its own `host`, it can register any name no connected relay currently owns, and it can read the directory. `from_host` is the broker's record of which relay registered the sender, and that relay named itself. There is no per-host identity. The token and every message cross the LAN in cleartext on `ws://`. Treat the token as full control of every agent on the bus.
@@ -71,7 +73,9 @@ Agents working on a task can join a named room (matching `^[A-Za-z0-9][A-Za-z0-9
 
 If the room does not exist yet, joining creates it; when `key` is non-empty (at most 256 characters, no NUL byte, not whitespace-only), the broker stores a per-room `scrypt` hash of the key and refuses future joins without the matching key (`bad-room-key`). Supplying a `key` when joining an existing open room is refused with `room-key-conflict`. Each agent may belong to at most 100 rooms (`too-many-rooms`).
 
-Room membership is tied to live registration: `leave_room`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, cancels any queued room copies for that membership (and `_flush` verifies current room membership and epoch for queued room copies before claiming them), and deletes empty rooms when the last member leaves. Each room incarnation carries an internal `epoch` so deleting and recreating a room name never lets an old message id replay prior room text into the new room.
+Room membership is tied to live registration: `leave_room`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, cancels any queued room copies for that membership (and `_flush` verifies current room membership and epoch for queued room copies before claiming them), and deletes empty rooms when the last member leaves. A duplicate `register` from the same live relay preserves its rooms; a register from a different owner clears them. Startup clears all room memberships and room rows and fails queued room copies, so there is no silent auto-rejoin.
+
+Each room incarnation carries an internal `epoch` made with `secrets.token_hex(16)` (16 random bytes as 32 lowercase hex characters) when the room row is inserted. Fan-out copies it into the `broadcasts.room_epoch` and every generated message's `room_epoch`. Membership checks in `_flush`, `_fanout`, `nack`, and receipt visibility compare that epoch, so deleting and recreating a room name never lets an old message id replay prior room text or expose an old receipt in the new room.
 
 ```json
 {"type":"leave_room","id":"<uuid>","from":"grok-aima","room":"task-auth"}
@@ -85,12 +89,16 @@ Room membership is tied to live registration: `leave_room`, `unregister`, a rela
 
 Only current members of the room may send to it (non-members receive `not-in-room`, whether or not the room exists, checked before `id-conflict`). Fan-out creates one ordered direct copy per currently online member except the sender, using the same `broadcasts` table, `copy_id` salt, `MAX_RECIPIENTS` cap, idempotent retry rules, and `id-conflict` guards across direct sends, global broadcasts, other rooms, and recreated room epochs.
 
+Fan-out is two-phase. It first snapshots the online room members and the names that already have a copy, applies the 1,000-new-copy cap, records the broadcast, and inserts every missing direct copy with a stable `copy_id(cast["salt"], name)` before awaiting any flush. It then rechecks the target relay and epoch-scoped membership for each copy; a lost relay or lapsed membership cancels that copy, and only surviving queued copies are handed to `_flush`. This keeps a disconnect or re-registration during an await from injecting a non-member. Each copy then follows the ordinary per-name order, ack, nack, retry, give-up, and `status --id` receipt rules; `kind` is `room` for the room id and `copy` with `room` set for a copy id. The same id, sender, room, and epoch is idempotent across retries and reaches no recipient twice.
+
 ```json
 {"type":"list_rooms","id":"<uuid>","from":"grok-aima"}
 {"type":"rooms","id":"<uuid>","rooms":[{"name":"task-auth","locked":true,"joined":true,"members":["grok-aima","rea-63"]}]}
 ```
 
 `list_rooms` returns open rooms and locked rooms that `from` has joined; locked rooms that the caller has not joined are hidden. `from` is optional when querying only open rooms.
+
+The store migration is additive and idempotent. `rooms` and `room_members` are created with `CREATE TABLE IF NOT EXISTS`; missing `broadcast`, `room`, `room_epoch`, `epoch`, and `from_host` columns are added after a `PRAGMA table_info` check. No v1 table, column, or frame semantics change. Old room rows with an empty epoch are backfilled as `room_epoch='legacy'` in both `broadcasts` and `messages`, so they cannot match a freshly generated epoch; `startup` then clears stale memberships and fails queued room copies. Before upgrading a running broker, take SQLite's online backup (`sqlite3 broker.db .backup copy.db`) rather than copying the database file, because a file copy can miss recent WAL writes and the broadcast salt.
 
 One message per name is in flight at a time, so mail arrives in the order the broker accepted it, across failures too. The broker sends the oldest unfinished message for a name when it is due, and sends the next one when the `ack` for it arrives; a `pull` sends it when nothing is in flight. A new send is handed over at once only when it is the head of that name's queue. The broker marks a row `delivered` before it sends the frame, so two paths cannot send the same row, and an `ack` is never overwritten. `ack` and `nack` are accepted only from the relay that owns the recipient. A relay that has already injected that id acks it again and does not inject it again.
 

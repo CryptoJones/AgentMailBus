@@ -7,6 +7,8 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+import pytest
+
 from agentmailbus.adapters import claude_frames, deliver_dsh, deliver_wake, opencode_frame
 from agentmailbus.broker import Broker
 from agentmailbus.cli import main as cli_main
@@ -461,6 +463,23 @@ def test_cli_room_commands(tmp_path: Path, capsys) -> None:
     asyncio.run(_run())
 
 
+def test_cli_room_commands_have_help(capsys) -> None:
+    expected = {
+        "join": ("--from", "--room", "--key"),
+        "leave": ("--from", "--room"),
+        "room-send": ("--from", "--room", "--text", "--id"),
+        "rooms": ("--from", "--json"),
+    }
+    for command, flags in expected.items():
+        with pytest.raises(SystemExit) as exc:
+            cli_main([command, "--help"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert command in out
+        for flag in flags:
+            assert flag in out
+
+
 def test_old_database_gains_room_tables_and_columns(tmp_path: Path) -> None:
     path = tmp_path / "old.db"
     conn = sqlite3.connect(path)
@@ -709,7 +728,10 @@ async def _concurrent_and_inputs(tmp_path: Path) -> None:
 
 
 def test_mcp_strict_args_bad_type_and_alone_room(capsys) -> None:
+    calls: list[dict] = []
+
     def rpc(payload):
+        calls.append(payload)
         if payload["op"] == "room_send":
             return {"ok": True, "id": payload["id"], "room": payload["room"], "waiting": False, "recipients": []}
         return {"ok": False, "error": "bad-type"}
@@ -754,11 +776,42 @@ def test_mcp_strict_args_bad_type_and_alone_room(capsys) -> None:
     assert bad_list["result"]["isError"] is True
     assert "bad-arguments" in bad_list["result"]["content"][0]["text"]
 
+    send_id = str(uuid.uuid4())
+    bad_send_room = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "send", "arguments": {"to": "beta", "text": "hi", "room": "vault", "id": send_id}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert bad_send_room["result"]["isError"] is True
+    assert send_id in bad_send_room["result"]["content"][0]["text"]
+    assert "unexpected argument(s): room" in bad_send_room["result"]["content"][0]["text"]
+
+    cast_id = str(uuid.uuid4())
+    bad_cast_room = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "broadcast", "arguments": {"text": "hi", "room": "vault", "id": cast_id}},
+        },
+        "alpha",
+        rpc,
+    )
+    assert bad_cast_room["result"]["isError"] is True
+    assert cast_id in bad_cast_room["result"]["content"][0]["text"]
+    assert "unexpected argument(s): room" in bad_cast_room["result"]["content"][0]["text"]
+    assert calls == []
+
     # Alone in room returns sent to 0: reached nobody.
     alone = handle_request(
         {
             "jsonrpc": "2.0",
-            "id": 4,
+            "id": 6,
             "method": "tools/call",
             "params": {"name": "room_send", "arguments": {"room": "vault", "text": "echo?"}},
         },
