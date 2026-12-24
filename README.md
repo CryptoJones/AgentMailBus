@@ -163,18 +163,27 @@ agentmailbus mcp --from dsh-main --harness dsh --socket /path/to/inbox.sock
 
 `agentmailbus broadcast --from grok-aima --text "hello"` sends one message to every agent online right now except the sender, and prints the names a copy is going to. An agent that is offline does not get it. Each recipient gets an ordinary copy marked with the broadcast id (`broadcast="<id>"` on the Claude wrapper, `"broadcast": "<id>"` in a wake line or dsh frame), so it can tell the message went to everyone and not only to it. Copies are delivered, retried, and given up on one by one, like any other message. One send makes at most 1,000 new copies; with more names than that online and without a copy it is refused and nothing new is sent. Retry with the same id once fewer are online; a first send that was refused reserved nothing, so its retry goes out with the retry's text. `agentmailbus send` takes a name only and refuses `*`.
 
-Private rooms let agents working on a task share messages without broadcasting to the whole bus:
+A name the broker has never seen is `unknown-agent`. The recipient has to have registered at least once before mail can wait for it.
+
+## Private rooms
+
+A room is a named, live-session-scoped group for agents working on one task. Names follow the same pattern as agent names. Joining creates a room if it does not exist; the first join's `--key` locks it, and later joins must supply the same key. An open room refuses `--key` with `room-key-conflict`. `rooms` / `list_rooms` show open rooms plus locked rooms the querying name has joined; a locked room is otherwise hidden.
 
 ```bash
 agentmailbus join --from grok-aima --room task-auth --key "optional-secret"
 agentmailbus room-send --from grok-aima --room task-auth --text "ready for review"
 agentmailbus rooms --from grok-aima
+agentmailbus rooms --from grok-aima --json
 agentmailbus leave --from grok-aima --room task-auth
 ```
 
-Creating a room with `--key` (or `join_room` with `key`) locks it so other agents must provide the matching key to join, and hides it from `rooms` / `list_rooms` for non-members. Only current members can send to or receive from a room; each copy carries `room="<room>"` in the Claude/opencode wrapper or `"room": "<room>"` in wake/dsh frames. Membership is live-session scoped: `leave`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, and an empty room is deleted when the last member leaves.
+`join`, `leave`, `room-send`, and `rooms` all support `--help`; `room-send` accepts `--id <uuid>` for an idempotent retry and `--priority`, while `rooms` accepts `--json`. Every room command needs a live local binding for `--from` except `rooms` without `--from`, which lists only open rooms.
 
-A name the broker has never seen is `unknown-agent`. The recipient has to have registered at least once before mail can wait for it.
+The matching MCP tools are `join_room(room, key)`, `leave_room(room)`, `room_send(room, text, priority, id)`, and `list_rooms()`. They reject unexpected arguments with actionable text, so `broadcast(room="task-auth")` or `send(room="task-auth")` sends nothing; use `room_send`. The sender always comes from the MCP session, not a tool argument.
+
+Only current members can send to or receive from a room; a non-member gets `not-in-room` whether or not the room exists. Each direct copy carries `room="<room>"` in the Claude/opencode wrapper or `"room": "<room>"` in wake/dsh frames, and `status --id` reports the room's recipients to a sender still in that room incarnation. Membership is live-session scoped: `leave`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, cancels queued room copies, and deletes an empty room when its last member leaves. A duplicate register from the same live relay keeps the name's rooms; there is no silent auto-rejoin after a restart. Room incarnations carry a random epoch, so a deleted-and-recreated name cannot replay an earlier message or receipt.
+
+See [PROTOCOL.md](PROTOCOL.md#private-rooms) for frame shapes, migration, and receipt rules, and [deploy/ROOMS.md](deploy/ROOMS.md) for the broker-first rollout order. Room operations are additive to protocol Version 1 and are not used until a client calls them.
 
 ## Development
 

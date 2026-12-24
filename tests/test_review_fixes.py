@@ -426,6 +426,29 @@ def test_relay_supervisor_notices_a_dead_relay() -> None:
         asyncio.run(_run_relay(Dead()))
 
 
+def test_relay_supervisor_closes_cleanly_on_signal(monkeypatch) -> None:
+    class Signaled:
+        async def wait(self):
+            await asyncio.sleep(0)
+
+    class FakeRelay:
+        def __init__(self):
+            self.done = asyncio.Event()
+            self.closed = False
+
+        async def run(self):
+            await self.done.wait()
+
+        async def close(self):
+            self.closed = True
+            self.done.set()
+
+    fake = FakeRelay()
+    monkeypatch.setattr("agentmailbus.cli._signal_event", lambda: Signaled())
+    asyncio.run(_run_relay(fake))
+    assert fake.closed
+
+
 # --- Mesh --------------------------------------------------------------------
 
 
