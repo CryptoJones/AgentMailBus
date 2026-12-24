@@ -17,7 +17,10 @@ class OmiMirror:
         if not self.enabled:
             return False
         title = f"AgentMailBus {message['id']}"
-        summary = f"{message['from']} at {message.get('from_host') or ''} to {message['to']}"
+        if message.get("room"):
+            summary = f"{message['from']} at {message.get('from_host') or ''} in room {message['room']} to {message['to']}"
+        else:
+            summary = f"{message['from']} at {message.get('from_host') or ''} to {message['to']}"
         try:
             proc = subprocess.run(
                 [

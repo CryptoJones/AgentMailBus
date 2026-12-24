@@ -623,7 +623,7 @@ async def _mesh(tmp_path: Path) -> None:
 
         # A rebound session with a new pid is delivered to the new binding.
         _bind(relay_b.registry, "beta", pid=os.getppid())
-        await _until(lambda: relay_b.registered["beta"]["pid"] == os.getppid())
+        await _until(lambda: "beta" in relay_b.registered and relay_b.registered["beta"]["pid"] == os.getppid())
         await relay_a.local_send("alpha", "beta", "fresh")
         await _until(lambda: "fresh" in rec_b.texts())
         assert [b["pid"] for b, m in rec_b.messages if m["text"] == "fresh"] == [os.getppid()]

@@ -190,7 +190,14 @@ def test_mcp_broadcast_tool() -> None:
         return {"ok": True, "id": payload["id"], "waiting": False, "recipients": ["beta", "gamma"]}
 
     tools = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, "alpha", rpc)
-    assert [t["name"] for t in tools["result"]["tools"]] == ["send", "broadcast"]
+    assert [t["name"] for t in tools["result"]["tools"]] == [
+        "send",
+        "broadcast",
+        "join_room",
+        "leave_room",
+        "room_send",
+        "list_rooms",
+    ]
     out = handle_request(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "broadcast", "arguments": {"text": "hi"}}},
         "alpha",

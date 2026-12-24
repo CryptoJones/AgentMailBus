@@ -16,7 +16,7 @@ from pathlib import Path
 from agentmailbus import __version__, autoname
 from agentmailbus.broker import Broker
 from agentmailbus.localcall import local_rpc
-from agentmailbus.mcp import named_error, serve_stdio
+from agentmailbus.mcp import COMMON_HINTS, REFUSALS, named_error, serve_stdio
 from agentmailbus.net import DEFAULT_ALLOW, load_secret, parse_allow
 from agentmailbus.omi import OmiMirror
 from agentmailbus.paths import data_dir
@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
     relay.add_argument("--config", required=True, type=Path)
     relay.set_defaults(func=_relay)
 
-    mcp = sub.add_parser("mcp", help="stdio MCP server with the send and broadcast tools")
+    mcp = sub.add_parser("mcp", help="stdio MCP server with the send, broadcast, and room tools")
     mcp.add_argument(
         "--from",
         dest="sender",
@@ -76,6 +76,36 @@ def main(argv: list[str] | None = None) -> None:
     cast.add_argument("--id", default="", help="reuse a UUID so a retry reaches nobody twice")
     cast.add_argument("--relay-socket", type=Path)
     cast.set_defaults(func=_send, to=BROADCAST)
+
+    join = sub.add_parser("join", help="join or create a private room")
+    join.add_argument("--from", dest="sender", required=True)
+    join.add_argument("--room", required=True)
+    join.add_argument("--key", default="", help="optional secret for a locked room")
+    join.add_argument("--relay-socket", type=Path)
+    join.set_defaults(func=_join_room)
+
+    leave = sub.add_parser("leave", help="leave a private room")
+    leave.add_argument("--from", dest="sender", required=True)
+    leave.add_argument("--room", required=True)
+    leave.add_argument("--relay-socket", type=Path)
+    leave.set_defaults(func=_leave_room)
+
+    rsend = sub.add_parser("room-send", help="send one message to online members of a room")
+    rsend.add_argument("--from", dest="sender", required=True)
+    rsend.add_argument("--room", required=True)
+    rsend.add_argument("--text", required=True)
+    rsend.add_argument("--priority", default="next")
+    rsend.add_argument("--id", default="", help="reuse a UUID so a retry reaches nobody twice")
+    rsend.add_argument("--relay-socket", type=Path)
+    rsend.set_defaults(func=_send, op="room_send")
+
+    rooms = sub.add_parser(
+        "rooms", help="list open rooms (pass --from to also see locked rooms you have joined)"
+    )
+    rooms.add_argument("--from", dest="sender", default="")
+    rooms.add_argument("--json", action="store_true")
+    rooms.add_argument("--relay-socket", type=Path)
+    rooms.set_defaults(func=_rooms)
 
     bind = sub.add_parser("bind", help="publish a live session name")
     bind.add_argument("name")
@@ -323,19 +353,32 @@ def _opencode_defaults(binding: dict, pid: int) -> None:
 def _send(args) -> None:
     # The id is made first, so every failure below names the id to retry with.
     mid = args.id or str(uuid.uuid4())
-    if args.cmd == "send" and args.to == BROADCAST:
+    is_room = getattr(args, "op", "send") == "room_send"
+    if not is_room and args.cmd == "send" and args.to == BROADCAST:
         raise SystemExit(
             f"bad-name (message id {mid}; this attempt sent nothing): send takes one name; use `agentmailbus broadcast`"
         )
-    payload = {
-        "op": "send",
-        "from": args.sender,
-        "to": args.to,
-        "text": args.text,
-        "priority": args.priority,
-        "id": mid,
-    }
-    for field in ("from", "to", "text", "priority", "id"):
+    if is_room:
+        payload = {
+            "op": "room_send",
+            "from": args.sender,
+            "room": args.room,
+            "text": args.text,
+            "priority": args.priority,
+            "id": mid,
+        }
+        text_fields = ("from", "room", "text", "priority", "id")
+    else:
+        payload = {
+            "op": "send",
+            "from": args.sender,
+            "to": args.to,
+            "text": args.text,
+            "priority": args.priority,
+            "id": mid,
+        }
+        text_fields = ("from", "to", "text", "priority", "id")
+    for field in text_fields:
         try:
             payload[field].encode("utf-8")
         except UnicodeEncodeError:
@@ -345,7 +388,7 @@ def _send(args) -> None:
                     "bad-id (this attempt sent no message): --id holds bytes that are not valid text; "
                     "retry with a UUID as the id or with no id"
                 ) from None
-            code = "bad-text" if field == "text" else f"bad-{field}"
+            code = "bad-text" if field == "text" else ("bad-name" if field == "room" else f"bad-{field}")
             raise SystemExit(
                 f"{code} (message id {mid}; this attempt sent nothing): --{field} "
                 "holds bytes that are not valid text"
@@ -374,23 +417,109 @@ def _send(args) -> None:
         more = result.get("more") or 0
         tail = f" and {more} more" if more else ""
         who = " ".join(names) + tail if names else "reached nobody"
-        print(f"{result.get('id', '')} broadcast to {len(names) + more}: {who}")
+        if is_room:
+            print(f"{result.get('id', '')} room {result.get('room', args.room)} sent to {len(names) + more}: {who}")
+        else:
+            print(f"{result.get('id', '')} broadcast to {len(names) + more}: {who}")
         return
     state = "queued" if result.get("waiting") else "accepted"
     print(f"{result.get('id', '')} {state}")
 
 
-def _cli_hints(sender: str) -> dict[str, str]:
+def _room_rpc(sock: Path, payload: dict, sender: str = "") -> dict:
+    for field, val in payload.items():
+        if isinstance(val, str):
+            try:
+                val.encode("utf-8")
+            except UnicodeEncodeError:
+                code = "bad-room-key" if field == "key" else "bad-name"
+                raise SystemExit(f"{code}: --{field} holds bytes that are not valid text") from None
+    try:
+        result = local_rpc(sock, payload)
+    except (OSError, ProtocolError) as exc:
+        why = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
+        if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            detail = f"this attempt sent nothing: no relay is listening at {sock}"
+        elif isinstance(exc, PermissionError):
+            detail = f"this attempt sent nothing: this user may not open {sock}"
+        else:
+            detail = "outcome unknown: this host's relay did not answer cleanly"
+        raise SystemExit(f"relay-down: {why}: {detail}") from None
+    if not result.get("ok"):
+        code = str(result.get("error") or "room-failed")
+        reason = str(result.get("reason") or "")
+        hints = _cli_hints(sender, has_id=False) if sender else {}
+        hint = hints.get(code) or COMMON_HINTS.get(code)
+        if code == "not-registered" and reason:
+            hint = REFUSALS.get(reason, reason)
+        raise SystemExit(f"{code}" + (f": {hint}" if hint else ""))
+    return result
+
+
+def _join_room(args) -> None:
+    result = _room_rpc(
+        _relay_socket(args.relay_socket),
+        {"op": "join_room", "from": args.sender, "room": args.room, "key": args.key},
+        args.sender,
+    )
+    members = " ".join(result.get("members") or [])
+    lock = " locked" if result.get("locked") else ""
+    print(f"joined {result.get('room', args.room)}{lock}: {members}")
+
+
+def _leave_room(args) -> None:
+    result = _room_rpc(
+        _relay_socket(args.relay_socket),
+        {"op": "leave_room", "from": args.sender, "room": args.room},
+        args.sender,
+    )
+    verb = "left" if result.get("was_member") else "not-in"
+    print(f"{verb} {result.get('room', args.room)}")
+
+
+def _rooms(args) -> None:
+    result = _room_rpc(
+        _relay_socket(args.relay_socket),
+        {"op": "list_rooms", "from": args.sender},
+        args.sender,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    for r in result.get("rooms") or []:
+        flags = "locked" if r.get("locked") else "open"
+        if r.get("joined"):
+            flags += ",joined"
+        members = ",".join(r.get("members") or [])
+        print(f"{r['name']}\t{flags}\t{members}")
+
+
+def _cli_hints(sender: str, *, has_id: bool = True) -> dict[str, str]:
     """What to do about a refused send, said for someone at a shell."""
+    retry_id = "; then retry with --id" if has_id else ""
+    retry_copy = "; a retry with that id is the same message, not a copy" if has_id else ""
     return {
         "sender-offline": (
             f"'{sender}' is not a live name on this host (never bound, or its process or socket is gone, "
             f"or its wake path is unusable); bind it with `agentmailbus bind --harness HARNESS {sender} ...` "
-            "(grok and orca also need --wake, dsh --socket, opencode --pid; see `agentmailbus bind --help`), "
-            "then retry with --id; a retry with that id is the same message, not a copy"
+            "(grok and orca also need --wake, dsh --socket, opencode --pid; see `agentmailbus bind --help`)"
+            f"{retry_id}{retry_copy}"
         ),
-        "not-registered": "the broker has not accepted this name; retry with --id in a moment",
-        "broker-down": "this host's relay has no broker connection; retry with --id once `agentmailbus who` succeeds",
+        "not-registered": (
+            "the broker has not accepted this name; retry with --id in a moment"
+            if has_id
+            else "the broker has not accepted this name; retry in a moment"
+        ),
+        "not-in-room": (
+            f"'{sender}' is not a member of that room; join it with "
+            f"`agentmailbus join --from {sender} --room <room>`"
+            + (", then retry with --id" if has_id else "")
+        ),
+        "broker-down": (
+            "this host's relay has no broker connection; retry with --id once `agentmailbus who` succeeds"
+            if has_id
+            else "this host's relay has no broker connection; try again once `agentmailbus who` succeeds"
+        ),
         "unknown-agent": "no agent by that name has ever registered; `agentmailbus who` lists the names the broker knows",
     }
 
@@ -506,9 +635,16 @@ def _status(args) -> None:
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return
-    head = f"{result.get('id')} {result.get('kind')} from {result.get('from')} at {result.get('created_at')}"
-    if result.get("kind") == "copy":
-        head += f" (a copy of broadcast {result.get('broadcast')})"
+    kind = result.get("kind")
+    if kind == "room" and result.get("room"):
+        head = f"{result.get('id')} room {result.get('room')} from {result.get('from')} at {result.get('created_at')}"
+    else:
+        head = f"{result.get('id')} {kind} from {result.get('from')} at {result.get('created_at')}"
+    if kind == "copy":
+        if result.get("room"):
+            head += f" (in room {result.get('room')}, message {result.get('broadcast')})"
+        else:
+            head += f" (a copy of broadcast {result.get('broadcast')})"
     print(head)
     recipients = result.get("recipients") or []
     for r in recipients:

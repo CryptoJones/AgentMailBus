@@ -37,7 +37,7 @@ The broker database is the queue, not an archive: finished rows are deleted afte
 
 ## MCP
 
-`agentmailbus mcp` speaks stdio MCP and exposes two tools, `send(to, text, priority, id)` and `broadcast(text, priority, id)`. The sender name comes from `--from`, or for Claude and opencode from the session itself (see below); a Claude session that stays off the bus gets no tools. The model cannot supply a different sender through the tool. Any process running as the same user can, through the relay socket or `agentmailbus send`.
+`agentmailbus mcp` speaks stdio MCP and exposes `send(to, text, priority, id)`, `broadcast(text, priority, id)`, `join_room(room, key)`, `leave_room(room)`, `room_send(room, text, priority, id)`, and `list_rooms()`. The sender name comes from `--from`, or for Claude and opencode from the session itself (see below); a Claude session that stays off the bus gets no tools. The model cannot supply a different sender through the tool. Any process running as the same user can, through the relay socket or `agentmailbus send`.
 
 Receiving is not a tool. Claude is injected through cc-socks. dsh is injected through its inbox socket. opencode is injected by its plugin. Grok is injected by a new line on the wake file.
 
@@ -159,9 +159,20 @@ agentmailbus mcp --from dsh-main --harness dsh --socket /path/to/inbox.sock
 
 `agentmailbus who` lists names. `agentmailbus send --from grok-aima --to rea-63 --text "hello"` is the same call the tool makes; add `--id <uuid>` to retry a send as the same message. The MCP tool does the same: a failed call names the id it used, and a retry with that id is not a second message. A refused send exits non-zero, prints nothing on stdout, and says on stderr what to do: the error code comes first, then, where there is one, the id and whether to retry with it, and, where the code alone does not say, what happened and a hint. A send from a name that is not live on this host fails with `sender-offline` before that attempt sends the message; bind the name (`agentmailbus bind`) and retry with the same id. A name the broker refuses, for instance because a connected relay on another host holds it, fails with `not-registered` and the broker's reason. `accepted`, or `queued` when the recipient cannot take it yet, is printed only when the broker took the message.
 
-`agentmailbus status --id <id>` shows where a message stands, one line per recipient (for a broadcast id, every copy the broker still keeps, up to 1,000 and a count of the rest): waiting; waiting to be sent again after an earlier hand-out (the recipient's relay may already have written it); handed to the recipient's relay with no ack yet; written by the recipient's relay (not necessarily read), with the time the ack was recorded; or given up after its attempts (a late ack can still mark it written). `--json` prints the receipt as JSON. It never shows the text. Run it on the sender's host to see every recipient; on a recipient's host it shows only that host's copies. The broker keeps a finished message for `retention_days` (7 by default); after that, for an id it never accepted, or on a host that neither sent it nor holds one of its recipients now, `status` says `unknown-message`.
+`agentmailbus status --id <id>` shows where a message stands, one line per recipient (for a broadcast or room id, every copy the broker still keeps, up to 1,000 and a count of the rest): waiting; waiting to be sent again after an earlier hand-out (the recipient's relay may already have written it); handed to the recipient's relay with no ack yet; written by the recipient's relay (not necessarily read), with the time the ack was recorded; or given up after its attempts (a late ack can still mark it written). `--json` prints the receipt as JSON. It never shows the text. Run it on the sender's host to see every recipient (for a room message, while the sender remains bound on that host in that room incarnation); on a recipient's host it shows only that host's copies. The broker keeps a finished message for `retention_days` (7 by default); after that, for an id it never accepted, or on a host that neither sent it nor holds one of its recipients now, `status` says `unknown-message`.
 
 `agentmailbus broadcast --from grok-aima --text "hello"` sends one message to every agent online right now except the sender, and prints the names a copy is going to. An agent that is offline does not get it. Each recipient gets an ordinary copy marked with the broadcast id (`broadcast="<id>"` on the Claude wrapper, `"broadcast": "<id>"` in a wake line or dsh frame), so it can tell the message went to everyone and not only to it. Copies are delivered, retried, and given up on one by one, like any other message. One send makes at most 1,000 new copies; with more names than that online and without a copy it is refused and nothing new is sent. Retry with the same id once fewer are online; a first send that was refused reserved nothing, so its retry goes out with the retry's text. `agentmailbus send` takes a name only and refuses `*`.
+
+Private rooms let agents working on a task share messages without broadcasting to the whole bus:
+
+```bash
+agentmailbus join --from grok-aima --room task-auth --key "optional-secret"
+agentmailbus room-send --from grok-aima --room task-auth --text "ready for review"
+agentmailbus rooms --from grok-aima
+agentmailbus leave --from grok-aima --room task-auth
+```
+
+Creating a room with `--key` (or `join_room` with `key`) locks it so other agents must provide the matching key to join, and hides it from `rooms` / `list_rooms` for non-members. Only current members can send to or receive from a room; each copy carries `room="<room>"` in the Claude/opencode wrapper or `"room": "<room>"` in wake/dsh frames. Membership is live-session scoped: `leave`, `unregister`, a relay disconnect, or a broker restart removes the agent from its rooms, and an empty room is deleted when the last member leaves.
 
 A name the broker has never seen is `unknown-agent`. The recipient has to have registered at least once before mail can wait for it.
 
